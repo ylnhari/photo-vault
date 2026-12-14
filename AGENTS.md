@@ -1,5 +1,7 @@
 # Photo Vault project instructions
 
+**Agent work split:** Codex CLI and Antigravity do the building, split by task complexity; Claude plans and reviews; any subagent or session starts on Sonnet and moves to Opus only for a complex task.
+
 ## Role
 Maintain a Google Photos-like local app: index personal photos, search by face/occasion/weather/year,
 browse by timeline and people. UI is a Svelte SPA talking to a FastAPI backend over JSON — no CLI scripts.
