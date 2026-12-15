@@ -26,12 +26,23 @@ MODES = ("combined", "image", "caption", "joint", "lexical")
 FILTER_FIELDS = {"year", "month", "media_type", "place", "weather", "occasion",
                  "scene", "festival_name", "group_size", "person_count", "mood",
                  "clothing_style", "location_type", "season", "photo_type", "time_of_day"}
+# Lock order:
+# 1. _process_lock is a leaf lock guarding _process, _process_lease, _process_seq,
+#    and _pending_processes. Never acquire _lock or open/wait on SQLite (including
+#    BEGIN IMMEDIATE) while holding _process_lock, and never acquire _process_lock
+#    inside a SQLite BEGIN IMMEDIATE transaction.
+# 2. _lock guards only _catalog_signature_cache and _snapshot_cache, and must not
+#    be acquired by status()/start() while a SQLite write transaction is open.
 _lock = threading.RLock()
+_process_lock = threading.Lock()
 _model_lock = threading.Lock()
 _query_model = None
 _query_cache = OrderedDict()
 _snapshot_cache = None
 _process = None
+_process_lease = None
+_process_seq = 0
+_pending_processes = []
 _warm_thread = None
 _warm_lock = threading.Lock()
 _SCHEMA = f"gemma2-full-image-caption-joint-768-v2-video{SEMANTIC_VIDEO_FPS:g}fps-scenes-max"
@@ -191,29 +202,122 @@ def profile():
     return digest([SEMANTIC_MODEL, SEMANTIC_REVISION, SEMANTIC_DIMENSION, _SCHEMA])
 
 
+def _process_exited(proc):
+    poll = getattr(proc, "poll", None)
+    return callable(poll) and poll() is not None
+
+
+def _reap_handle(proc):
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=0)
+        except Exception:
+            pass
+
+
+def _reap_locked(reap_active=True):
+    global _process, _process_lease
+    still_pending = []
+    for proc in _pending_processes:
+        if _process_exited(proc):
+            _reap_handle(proc)
+        else:
+            still_pending.append(proc)
+    _pending_processes[:] = still_pending
+    if reap_active and _process is not None and _process_exited(_process):
+        _reap_handle(_process)
+        _process = None
+        _process_lease = None
+
+
+def _track_pending_locked(proc):
+    if proc is not None and callable(getattr(proc, "poll", None)):
+        if _process_exited(proc):
+            _reap_handle(proc)
+        else:
+            _pending_processes.append(proc)
+
+
+def _terminate_process(proc):
+    terminate = getattr(proc, "terminate", None)
+    if callable(terminate):
+        try:
+            terminate()
+        except Exception:
+            pass
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=2)
+            return
+        except Exception:
+            pass
+    kill = getattr(proc, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except Exception:
+            pass
+    if callable(wait):
+        try:
+            wait(timeout=2)
+            return
+        except Exception:
+            pass
+    with _process_lock:
+        _track_pending_locked(proc)
+
+
+def _dead_worker(job, proc, proc_lease):
+    if not job.get("running") or proc is None:
+        return False
+    if not proc_lease or proc_lease != job.get("lease"):
+        return False
+    return _process_exited(proc)
+
+
+def _worker_interrupted(job, proc, proc_lease):
+    if not job.get("running"):
+        return False
+    return time.time() - job.get("updated_at", 0) > 600 or _dead_worker(job, proc, proc_lease)
+
+
 def status():
+    with _process_lock:
+        _reap_locked(reap_active=False)
+        proc, proc_lease = _process, _process_lease
     with connection() as conn:
         job = state_get(conn, "job", {})
-        if job.get("running") and time.time()-job.get("updated_at", 0) > 600:
+        if _worker_interrupted(job, proc, proc_lease):
             conn.rollback()
             conn.execute("BEGIN IMMEDIATE")
             job = state_get(conn, "job", {})
-            if job.get("running") and time.time()-job.get("updated_at", 0) > 600:
+            if _worker_interrupted(job, proc, proc_lease):
                 job.update(running=False, state="interrupted", phase="Resume available")
                 job.pop("lease", None)
                 state_put(conn, "job", job)
+                conn.commit()
+            else:
+                conn.rollback()
         active = state_get(conn, "active")
-        build = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
+        build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
+        build = dict(build_row) if build_row else None
         expected_catalog = state_get(conn, "catalog:"+active) if active else None
-        stale = bool(expected_catalog and expected_catalog != current_catalog_signature())
-        return {"ready": bool(build and build["status"] == "ready" and build["profile"] == profile() and not stale),
-                "stale": stale, "active_generation": active, "model": SEMANTIC_MODEL, "revision": SEMANTIC_REVISION,
-                "query_ready": _query_model is not None,
-                "query_loading": bool(_warm_thread and _warm_thread.is_alive()),
-                "index": {key: build[key] if build else 0 for key in ("photos", "videos")}
-                         | {"total": build["expected"] if build else 0},
-                "job": {"running": False, "state": "not_started", "total": 0,
-                        "done": 0, "failed": 0, "phase": "", "updated_at": 0, **job}}
+    with _process_lock:
+        _reap_locked(reap_active=(
+            _process_lease == proc_lease
+            and (not job.get("running") or not _process_lease or _process_lease != job.get("lease"))
+        ))
+    stale = bool(expected_catalog and expected_catalog != current_catalog_signature())
+    return {"ready": bool(build and build["status"] == "ready" and build["profile"] == profile() and not stale),
+            "stale": stale, "active_generation": active, "model": SEMANTIC_MODEL, "revision": SEMANTIC_REVISION,
+            "query_ready": _query_model is not None,
+            "query_loading": bool(_warm_thread and _warm_thread.is_alive()),
+            "index": {key: build[key] if build else 0 for key in ("photos", "videos")}
+                     | {"total": build["expected"] if build else 0},
+            "job": {"running": False, "state": "not_started", "total": 0,
+                    "done": 0, "failed": 0, "phase": "", "updated_at": 0, **job}}
 
 
 def has_active_index():
@@ -226,16 +330,39 @@ def has_active_index():
 
 
 def start():
-    global _process
+    global _process, _process_lease, _process_seq
     lease = uuid.uuid4().hex
-    with _lock, connection() as conn:
+    with _process_lock:
+        _reap_locked(reap_active=False)
+        prev_proc, prev_lease = _process, _process_lease
+    with connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         old = state_get(conn, "job", {})
-        if old.get("running") and time.time()-old.get("updated_at", 0) < 600:
+        old_lease = old.get("lease")
+        was_running = bool(old.get("running"))
+        is_stale = was_running and (time.time() - old.get("updated_at", 0) >= 600)
+        is_dead = _dead_worker(old, prev_proc, prev_lease)
+        if was_running and not is_stale and not is_dead:
             raise BuildConflict("A local search index build is already running")
         state_put(conn, "job", {"running": True, "state": "preparing", "lease": lease,
                                 "total": 0, "done": 0, "failed": 0,
                                 "phase": "Preparing library", "updated_at": time.time()})
+    to_terminate = None
+    with _process_lock:
+        _reap_locked(reap_active=True)
+        _process_seq += 1
+        my_seq = _process_seq
+        if _process is not None:
+            owned_stale = is_stale and bool(_process_lease) and _process_lease == old_lease
+            was_interrupted = not was_running and old.get("state") == "interrupted"
+            if (owned_stale or was_interrupted) and not _process_exited(_process):
+                to_terminate = _process
+            else:
+                _track_pending_locked(_process)
+            _process = None
+            _process_lease = None
+    if to_terminate is not None:
+        _terminate_process(to_terminate)
     # Inference process inherits no provider credentials. It has an independent
     # model and low process priority so indexing cannot hold up query inference.
     keep = {
@@ -249,11 +376,11 @@ def start():
                 "DO_NOT_TRACK": "1", "ANONYMIZED_TELEMETRY": "False",
                 "OPENBLAS_NUM_THREADS": "2", "OMP_NUM_THREADS": "4"})
     try:
-        _process = subprocess.Popen([sys.executable, "-m", "semantic_worker", lease],
-                                    cwd=os.path.dirname(__file__), env=env,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        proc = subprocess.Popen([sys.executable, "-m", "semantic_worker", lease],
+                                cwd=os.path.dirname(__file__), env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         with connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -263,6 +390,12 @@ def start():
                 job.pop("lease", None)
                 state_put(conn, "job", job)
         raise SemanticUnavailable("Could not start local indexing worker") from None
+    with _process_lock:
+        if _process_seq == my_seq:
+            _process = proc
+            _process_lease = lease
+        else:
+            _track_pending_locked(proc)
     return status()
 
 
@@ -350,22 +483,6 @@ def write_frame(identity, fp, key, image, joint, lease):
         _check_lease(conn, lease)
         conn.execute("INSERT OR IGNORE INTO frame_cache VALUES (?,?,?,?,?)",
                      (identity, fp, key, image.tobytes(), joint.tobytes()))
-
-
-@contextmanager
-def stable_catalog():
-    # Reserve the source writer briefly while validating/publishing a generation.
-    # No production catalog statement changes data. WAL readers remain available.
-    if not os.path.exists(IMAGE_CATALOG_PATH):
-        yield None
-        return
-    conn = sqlite3.connect(IMAGE_CATALOG_PATH, timeout=20)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        yield conn
-    finally:
-        conn.rollback()
-        conn.close()
 
 
 def _check_build_ready(conn, generation):
@@ -591,7 +708,7 @@ def _resolve_generation(generation, preview):
         if not build or build["profile"] != profile() or (build["status"] != "ready" and not preview):
             raise SemanticUnavailable("No complete visual search index is available yet")
         if build["status"] != "ready" and (selected != job.get("generation") or
-                job.get("state") not in ("indexing", "stopped", "incomplete", "changed", "failed")):
+                job.get("state") not in ("indexing", "stopped", "interrupted", "incomplete", "changed", "failed")):
             raise SemanticUnavailable("Only the current staged build is available for preview")
         return selected, dict(build)
 
