@@ -2,6 +2,7 @@ from contextlib import closing
 import json
 import sqlite3
 import subprocess
+import threading
 import time
 
 import numpy as np
@@ -22,6 +23,8 @@ def semantic_store(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "_catalog_signature_cache", None)
     monkeypatch.setattr(store, "_process", None)
     monkeypatch.setattr(store, "_process_lease", None)
+    monkeypatch.setattr(store, "_process_seq", 0)
+    monkeypatch.setattr(store, "_pending_processes", [])
     monkeypatch.setattr(store, "document_text", lambda row: row.get("caption_json", ""))
     with sqlite3.connect(store.IMAGE_CATALOG_PATH) as conn:
         conn.execute("CREATE TABLE images (id TEXT PRIMARY KEY, data_json TEXT NOT NULL)")
@@ -538,15 +541,31 @@ def test_preview_allowed_when_job_interrupted(semantic_store, monkeypatch):
 
 
 class _FakeProc:
-    def __init__(self, returncode=None):
+    def __init__(self, returncode=None, *, exit_on_terminate=True, exit_on_kill=True):
         self.returncode = returncode
+        self.exit_on_terminate = exit_on_terminate
+        self.exit_on_kill = exit_on_kill
         self.wait_calls = 0
+        self.terminate_calls = 0
+        self.kill_calls = 0
 
     def poll(self):
         return self.returncode
 
+    def terminate(self):
+        self.terminate_calls += 1
+        if self.exit_on_terminate and self.returncode is None:
+            self.returncode = -15
+
+    def kill(self):
+        self.kill_calls += 1
+        if self.exit_on_kill and self.returncode is None:
+            self.returncode = -9
+
     def wait(self, timeout=None):
         self.wait_calls += 1
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("semantic_worker", timeout or 0)
         return self.returncode
 
 
@@ -647,3 +666,154 @@ def test_status_stale_timeout_releases_write_lock_before_catalog_signature(seman
     assert checked == [True]
     assert result["job"]["state"] == "interrupted"
     assert result["ready"] is True
+
+
+def test_status_and_start_do_not_deadlock_across_lock_and_sqlite(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    store.start()
+    proc1.returncode = -9
+
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda path, *args, **kwargs: real_connect(path, *args, **{**kwargs, "timeout": 0.3}),
+    )
+
+    real_state_get = store.state_get
+    a_in_begin_immediate = threading.Event()
+    b_entered_start = threading.Event()
+    calls = {"count": 0}
+
+    def slow_state_get(conn, key, default=None):
+        val = real_state_get(conn, key, default)
+        if key == "job" and threading.current_thread().name == "status-thread":
+            calls["count"] += 1
+            if calls["count"] == 2:
+                a_in_begin_immediate.set()
+                b_entered_start.wait(0.5)
+                time.sleep(0.05)
+        return val
+
+    monkeypatch.setattr(store, "state_get", slow_state_get)
+
+    results = {}
+    errors = []
+
+    def run_status():
+        try:
+            results["status"] = store.status()
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_start():
+        try:
+            assert a_in_begin_immediate.wait(0.5)
+            b_entered_start.set()
+            results["start"] = store.start()
+        except Exception as exc:
+            errors.append(exc)
+
+    t_status = threading.Thread(target=run_status, name="status-thread")
+    t_start = threading.Thread(target=run_start, name="start-thread")
+    with store._lock:
+        t_status.start()
+        t_start.start()
+        t_status.join(timeout=2)
+        t_start.join(timeout=2)
+
+    assert not t_status.is_alive()
+    assert not t_start.is_alive()
+    assert errors == []
+    assert results["status"]["job"]["state"] in ("interrupted", "preparing")
+    assert results["start"]["job"]["running"] is True
+
+
+def test_start_preserves_unexited_previous_handle_and_reaps_later(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    started = store.start()
+    assert store.job_update(started["job"]["lease"], running=False, state="complete") is True
+
+    restarted = store.start()
+
+    assert restarted["job"]["running"] is True
+    assert proc1.wait_calls == 0
+    assert store._pending_processes == [proc1]
+    assert store._process is proc2
+
+    proc1.returncode = 0
+    store.status()
+
+    assert proc1.wait_calls == 1
+    assert store._pending_processes == []
+
+
+@pytest.mark.parametrize(
+    ("exit_on_terminate", "expected_kills", "expected_waits"),
+    [(True, 0, 1), (False, 1, 2)],
+)
+def test_start_terminates_timed_out_live_worker_and_kills_if_needed(
+    semantic_store, monkeypatch, exit_on_terminate, expected_kills, expected_waits
+):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None, exit_on_terminate=exit_on_terminate, exit_on_kill=True)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    first = store.start()
+    with store.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = store.state_get(conn, "job", {})
+        job["updated_at"] = time.time() - 700
+        store.state_put(conn, "job", job)
+
+    second = store.start()
+
+    assert second["job"]["lease"] != first["job"]["lease"]
+    assert proc1.terminate_calls == 1
+    assert proc1.kill_calls == expected_kills
+    assert proc1.wait_calls == expected_waits
+    assert store._process is proc2
+
+
+def test_start_clobber_window_does_not_overwrite_newer_start(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    lease_holder = {}
+    calls = {"popen": 0}
+
+    def racing_popen(cmd, *args, **kwargs):
+        calls["popen"] += 1
+        if calls["popen"] == 1:
+            lease1 = cmd[-1]
+            assert store.job_update(lease1, running=False, state="empty") is True
+            second = store.start()
+            lease_holder["lease2"] = second["job"]["lease"]
+            return proc1
+        return proc2
+
+    monkeypatch.setattr(subprocess, "Popen", racing_popen)
+
+    store.start()
+
+    assert store._process is proc2
+    assert store._process_lease == lease_holder["lease2"]
+    assert store._pending_processes == [proc1]
+
+    proc2.returncode = -9
+    status = store.status()
+
+    assert status["job"]["running"] is False
+    assert status["job"]["state"] == "interrupted"

@@ -26,13 +26,23 @@ MODES = ("combined", "image", "caption", "joint", "lexical")
 FILTER_FIELDS = {"year", "month", "media_type", "place", "weather", "occasion",
                  "scene", "festival_name", "group_size", "person_count", "mood",
                  "clothing_style", "location_type", "season", "photo_type", "time_of_day"}
+# Lock order:
+# 1. _process_lock is a leaf lock guarding _process, _process_lease, _process_seq,
+#    and _pending_processes. Never acquire _lock or open/wait on SQLite (including
+#    BEGIN IMMEDIATE) while holding _process_lock, and never acquire _process_lock
+#    inside a SQLite BEGIN IMMEDIATE transaction.
+# 2. _lock guards only _catalog_signature_cache and _snapshot_cache, and must not
+#    be acquired by status()/start() while a SQLite write transaction is open.
 _lock = threading.RLock()
+_process_lock = threading.Lock()
 _model_lock = threading.Lock()
 _query_model = None
 _query_cache = OrderedDict()
 _snapshot_cache = None
 _process = None
 _process_lease = None
+_process_seq = 0
+_pending_processes = []
 _warm_thread = None
 _warm_lock = threading.Lock()
 _SCHEMA = f"gemma2-full-image-caption-joint-768-v2-video{SEMANTIC_VIDEO_FPS:g}fps-scenes-max"
@@ -197,62 +207,105 @@ def _process_exited(proc):
     return callable(poll) and poll() is not None
 
 
-def _reap_process():
+def _reap_handle(proc):
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=0)
+        except Exception:
+            pass
+
+
+def _reap_locked(reap_active=True):
     global _process, _process_lease
-    proc = _process
-    if proc is None:
-        _process_lease = None
-        return
-    if _process_exited(proc):
-        wait = getattr(proc, "wait", None)
-        if callable(wait):
-            try:
-                wait(0)
-            except Exception:
-                pass
+    still_pending = []
+    for proc in _pending_processes:
+        if _process_exited(proc):
+            _reap_handle(proc)
+        else:
+            still_pending.append(proc)
+    _pending_processes[:] = still_pending
+    if reap_active and _process is not None and _process_exited(_process):
+        _reap_handle(_process)
         _process = None
         _process_lease = None
 
 
-def _dead_worker(job):
-    if not job.get("running"):
-        return False
-    with _lock:
-        proc, proc_lease = _process, _process_lease
-        if proc is None:
-            return False
-        if proc_lease is not None and proc_lease != job.get("lease"):
-            return False
-        return _process_exited(proc)
+def _track_pending_locked(proc):
+    if proc is not None and callable(getattr(proc, "poll", None)):
+        if _process_exited(proc):
+            _reap_handle(proc)
+        else:
+            _pending_processes.append(proc)
 
 
-def _worker_interrupted(job):
+def _terminate_process(proc):
+    terminate = getattr(proc, "terminate", None)
+    if callable(terminate):
+        try:
+            terminate()
+        except Exception:
+            pass
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=2)
+            return
+        except Exception:
+            pass
+    kill = getattr(proc, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except Exception:
+            pass
+    if callable(wait):
+        try:
+            wait(timeout=2)
+            return
+        except Exception:
+            pass
+    with _process_lock:
+        _track_pending_locked(proc)
+
+
+def _dead_worker(job, proc, proc_lease):
+    if not job.get("running") or proc is None:
+        return False
+    if not proc_lease or proc_lease != job.get("lease"):
+        return False
+    return _process_exited(proc)
+
+
+def _worker_interrupted(job, proc, proc_lease):
     if not job.get("running"):
         return False
-    return time.time() - job.get("updated_at", 0) > 600 or _dead_worker(job)
+    return time.time() - job.get("updated_at", 0) > 600 or _dead_worker(job, proc, proc_lease)
 
 
 def status():
+    with _process_lock:
+        _reap_locked(reap_active=False)
+        proc, proc_lease = _process, _process_lease
     with connection() as conn:
         job = state_get(conn, "job", {})
-        if _worker_interrupted(job):
+        if _worker_interrupted(job, proc, proc_lease):
             conn.rollback()
             conn.execute("BEGIN IMMEDIATE")
             job = state_get(conn, "job", {})
-            if _worker_interrupted(job):
+            if _worker_interrupted(job, proc, proc_lease):
                 job.update(running=False, state="interrupted", phase="Resume available")
                 job.pop("lease", None)
                 state_put(conn, "job", job)
                 conn.commit()
             else:
                 conn.rollback()
-        with _lock:
-            if not job.get("running") or (_process_lease is not None and _process_lease != job.get("lease")):
-                _reap_process()
         active = state_get(conn, "active")
         build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
         build = dict(build_row) if build_row else None
         expected_catalog = state_get(conn, "catalog:"+active) if active else None
+    with _process_lock:
+        _reap_locked(reap_active=not job.get("running") or not _process_lease or _process_lease != job.get("lease"))
     stale = bool(expected_catalog and expected_catalog != current_catalog_signature())
     return {"ready": bool(build and build["status"] == "ready" and build["profile"] == profile() and not stale),
             "stale": stale, "active_generation": active, "model": SEMANTIC_MODEL, "revision": SEMANTIC_REVISION,
@@ -274,23 +327,40 @@ def has_active_index():
 
 
 def start():
-    global _process, _process_lease
+    global _process, _process_lease, _process_seq
     lease = uuid.uuid4().hex
-    with _lock, connection() as conn:
+    with _process_lock:
+        _reap_locked(reap_active=False)
+        prev_proc, prev_lease = _process, _process_lease
+    with connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         old = state_get(conn, "job", {})
-        if old.get("running"):
-            if not _worker_interrupted(old):
-                raise BuildConflict("A local search index build is already running")
+        was_running = bool(old.get("running"))
+        is_stale = was_running and (time.time() - old.get("updated_at", 0) >= 600)
+        is_dead = _dead_worker(old, prev_proc, prev_lease)
+        if was_running and not is_stale and not is_dead:
+            raise BuildConflict("A local search index build is already running")
+        if was_running:
             old.update(running=False, state="interrupted", phase="Resume available")
             old.pop("lease", None)
             state_put(conn, "job", old)
-        _reap_process()
-        _process = None
-        _process_lease = None
         state_put(conn, "job", {"running": True, "state": "preparing", "lease": lease,
                                 "total": 0, "done": 0, "failed": 0,
                                 "phase": "Preparing library", "updated_at": time.time()})
+    to_terminate = None
+    with _process_lock:
+        _reap_locked(reap_active=True)
+        _process_seq += 1
+        my_seq = _process_seq
+        if _process is not None:
+            if is_stale and bool(_process_lease) and _process_lease == old.get("lease") and not _process_exited(_process):
+                to_terminate = _process
+            else:
+                _track_pending_locked(_process)
+            _process = None
+            _process_lease = None
+    if to_terminate is not None:
+        _terminate_process(to_terminate)
     # Inference process inherits no provider credentials. It has an independent
     # model and low process priority so indexing cannot hold up query inference.
     keep = {
@@ -309,9 +379,6 @@ def start():
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        with _lock:
-            _process = proc
-            _process_lease = lease
     except Exception:
         with connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -321,6 +388,12 @@ def start():
                 job.pop("lease", None)
                 state_put(conn, "job", job)
         raise SemanticUnavailable("Could not start local indexing worker") from None
+    with _process_lock:
+        if _process_seq == my_seq:
+            _process = proc
+            _process_lease = lease
+        else:
+            _track_pending_locked(proc)
     return status()
 
 
