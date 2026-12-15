@@ -107,11 +107,15 @@ test("DiscoverTab.svelte wrapper provides every state key read or written by dis
   await controller.createEvaluation({ q: "lake", filters: {}, person: null, preview: false });
   state.evaluation = { id: "eval-1", judgments: {}, complete: false };
   await controller.rate("p1", 2);
+  state.evaluation = { id: "eval-1", judgments: { p1: 2 }, complete: true };
+  state.editingRatings = true;
+  await controller.rate("p1", 3);
   await controller.retrySaveRatings();
   controller.resetEvaluation();
   controller.onVisibilityChange(true, true);
   controller.destroy();
 
+  assert.ok(observedReads.has("editingRatings"), "expected editingRatings to be observed");
   for (const key of observedReads) {
     assert.ok(CONTROLLER_STATE_KEYS.read.includes(key), `CONTROLLER_STATE_KEYS.read missing ${key}`);
   }
@@ -274,7 +278,15 @@ test("start/stop failure triggers fallback refresh preserving statusError, and c
   assert.equal(state.statusError, "");
 });
 
-test("startIndex ignores post-destroy resolve/reject and honors serial precedence over error", async () => {
+test("startIndex/stopIndex check destroy when jobBusy=false and honor serial check on late success", async () => {
+  const hFresh = makeHarness();
+  hFresh.controller.destroy();
+  assert.equal(await hFresh.controller.startIndex(), false);
+  assert.equal(await hFresh.controller.stopIndex(), false);
+  assert.equal(hFresh.calls.start, 0);
+  assert.equal(hFresh.calls.stop, 0);
+  assert.equal(hFresh.state.jobBusy, false);
+
   const d1 = deferred();
   const { state, controller } = makeHarness({
     semanticStart: () => d1.promise,
@@ -313,6 +325,22 @@ test("startIndex ignores post-destroy resolve/reject and honors serial precedenc
   assert.equal(h3.calls.status.length, 1);
   assert.equal(h3.state.jobBusy, false);
 
+  const d4 = deferred();
+  const h4 = makeHarness({
+    semanticStart: () => d4.promise,
+    semanticStatus: () => Promise.resolve({ ready: true, job: { running: false, state: "complete" } }),
+  });
+  const p4 = h4.controller.startIndex();
+  await h4.controller.refreshStatus({ force: true });
+  d4.resolve({ ready: false, job: { running: true, state: "preparing" } });
+  assert.equal(await p4, false);
+  assert.deepEqual(h4.state.status, { ready: true, job: { running: false, state: "complete" } });
+  assert.equal(h4.state.jobBusy, false);
+
+  assert.deepEqual(
+    indexActionOutcome({ destroyed: false, serial: 1, currentSerial: 2, nextStatus: { ready: true } }),
+    { applyStatus: false, nextStatus: null, setError: false, error: "", refresh: false, clearBusy: true },
+  );
   assert.deepEqual(
     indexActionOutcome({ destroyed: false, serial: 1, currentSerial: 2, errorMessage: "Conflict" }),
     { applyStatus: false, nextStatus: null, setError: false, error: "", refresh: false, clearBusy: true },
@@ -381,6 +409,28 @@ test("queueSave and retrySaveRatings honor complete, saveBusy, destroy, saveSeri
   dSwitch.resolve({ id: "eval-1", judgments: { p1: 2 }, complete: true });
   assert.equal(await pSwitch, false);
   assert.equal(h3.state.evaluation.id, "eval-2");
+
+  const hRetryDead = makeHarness();
+  assert.equal(hRetryDead.controller.retrySaveRatings(), false);
+  hRetryDead.state.evaluation = { id: "eval-1", judgments: { p1: 2 }, complete: false };
+  hRetryDead.state.saveBusy = false;
+  hRetryDead.controller.destroy();
+  assert.equal(hRetryDead.controller.retrySaveRatings(), false);
+  assert.equal(hRetryDead.calls.save.length, 0);
+  assert.equal(hRetryDead.state.saveBusy, false);
+
+  const dFirstSave = deferred();
+  const hQueuedDestroy = makeHarness({ saveSemanticEvaluation: () => dFirstSave.promise });
+  hQueuedDestroy.state.evaluation = { id: "eval-1", judgments: {}, complete: false };
+  const pFirstQueued = hQueuedDestroy.controller.rate("p1", 1);
+  const pSecondQueued = hQueuedDestroy.controller.rate("p1", 2);
+  await Promise.resolve();
+  assert.equal(hQueuedDestroy.calls.save.length, 1);
+  hQueuedDestroy.controller.destroy();
+  dFirstSave.resolve({ id: "eval-1", judgments: { p1: 1 }, complete: false });
+  assert.equal(await pFirstQueued, false);
+  assert.equal(await pSecondQueued, false);
+  assert.equal(hQueuedDestroy.calls.save.length, 1);
 });
 
 test("createEvaluation enforces entry guards, double-submit, AbortError, hidden tab, visibility cancel, and superseded finally", async () => {
@@ -451,7 +501,8 @@ test("createEvaluation enforces entry guards, double-submit, AbortError, hidden 
   assert.equal(state.evaluationError, "");
   assert.equal(state.evaluationBusy, false);
 
-  // Superseded request's finally must NOT clear evaluationBusy of a newer in-flight evaluation
+  // Superseded request's finally must NOT clear evaluationBusy of a newer in-flight evaluation,
+  // and superseded request's non-AbortError rejection must NOT show evaluationError on an active tab
   const pOld = controller.createEvaluation(submitted);
   controller.resetEvaluation();
   assert.equal(calls.evaluation[5].signal.aborted, true);
@@ -465,9 +516,33 @@ test("createEvaluation enforces entry guards, double-submit, AbortError, hidden 
   assert.deepEqual(state.evaluation, { id: "new-eval" });
   assert.equal(state.evaluationBusy, false);
 
-  // Destroy guard on createEvaluation
-  controller.destroy();
-  assert.equal(await controller.createEvaluation(submitted), false);
+  state.evaluation = null;
+  const pSupersededErr = controller.createEvaluation(submitted);
+  controller.resetEvaluation();
+  const pNewerOk = controller.createEvaluation(submitted);
+  assert.equal(state.evaluationBusy, true);
+  queue.shift().reject(new Error("Old 500 error"));
+  assert.equal(await pSupersededErr, false);
+  assert.equal(state.evaluationError, "");
+  assert.equal(state.evaluationBusy, true);
+  queue.shift().resolve({ id: "newer-eval" });
+  assert.equal(await pNewerOk, true);
+  assert.deepEqual(state.evaluation, { id: "newer-eval" });
+  assert.equal(state.evaluationBusy, false);
+
+  // Destroy while createEvaluation is in flight aborts signal and skips post-destroy state writes
+  const dDestroyEval = deferred();
+  const hDestroyEval = makeHarness({ semanticEvaluation: () => dDestroyEval.promise });
+  const pDestroyEval = hDestroyEval.controller.createEvaluation(submitted);
+  assert.equal(hDestroyEval.state.evaluationBusy, true);
+  assert.equal(hDestroyEval.calls.evaluation[0].signal.aborted, false);
+  hDestroyEval.controller.destroy();
+  assert.equal(hDestroyEval.calls.evaluation[0].signal.aborted, true);
+  dDestroyEval.resolve({ id: "post-destroy-eval" });
+  assert.equal(await pDestroyEval, false);
+  assert.equal(hDestroyEval.state.evaluation, null);
+  assert.equal(hDestroyEval.state.evaluationBusy, true);
+  assert.equal(await hDestroyEval.controller.createEvaluation(submitted), false);
 });
 
 test("syncPolling registers, fires, aborts on hide, and clears interval on destroy", async () => {
