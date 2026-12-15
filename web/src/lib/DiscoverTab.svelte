@@ -2,11 +2,7 @@
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import { api } from "./api.js";
   import PhotoGrid from "./PhotoGrid.svelte";
-  import { createRequestGate } from "./requestGate.js";
-  import {
-    applyCurrentResult, canApplyStatus, indexActionOutcome, isViewActive,
-    nextStatusError, saveOutcome,
-  } from "./discoverState.js";
+  import { createDiscoverController } from "./discoverController.js";
 
   export let visible = false;
   const dispatch = createEventDispatcher();
@@ -37,15 +33,38 @@
   let metricsFresh = true;
   let saveBusy = false;
   let saveError = "";
-  let pollTimer = null;
   let searchController = null;
-  let statusController = null;
   let requestSerial = 0;
-  let statusSerial = 0;
-  let saving = Promise.resolve();
-  let saveSerial = 0;
   let destroyed = false;
-  const evaluationGate = createRequestGate();
+
+  const controller = createDiscoverController({
+    api,
+    explain,
+    getState: () => ({
+      visible,
+      hidden: typeof document !== "undefined" ? document.hidden : false,
+      destroyed,
+      jobBusy,
+      statusError,
+      evaluation,
+      editingRatings,
+      saveBusy,
+      searchBusy,
+      searchError,
+    }),
+    setState: (patch) => {
+      if ("status" in patch) status = patch.status;
+      if ("statusError" in patch) statusError = patch.statusError;
+      if ("jobBusy" in patch) jobBusy = patch.jobBusy;
+      if ("evaluation" in patch) evaluation = patch.evaluation;
+      if ("evaluationBusy" in patch) evaluationBusy = patch.evaluationBusy;
+      if ("evaluationError" in patch) evaluationError = patch.evaluationError;
+      if ("editingRatings" in patch) editingRatings = patch.editingRatings;
+      if ("metricsFresh" in patch) metricsFresh = patch.metricsFresh;
+      if ("saveBusy" in patch) saveBusy = patch.saveBusy;
+      if ("saveError" in patch) saveError = patch.saveError;
+    },
+  });
 
   $: filters = {
     ...(year.trim() ? { year: year.trim() } : {}),
@@ -77,19 +96,11 @@
       return;
     }
     const serial = ++requestSerial;
-    evaluationGate.cancel();
-    evaluationBusy = false;
     searchController?.abort();
     searchController = new AbortController();
     searchBusy = true;
     searchError = "";
-    evaluationError = "";
-    saveSerial += 1;
-    saveBusy = false;
-    saveError = "";
-    evaluation = null;
-    editingRatings = false;
-    metricsFresh = true;
+    controller.resetEvaluation();
     results = [];
     searchMeta = null;
     const payload = requestPayload();
@@ -115,159 +126,27 @@
     return message;
   }
 
-  const isActive = () => isViewActive({ visible, hidden: document.hidden, destroyed });
-
-  async function refreshStatus({ force = false, preserveError = false } = {}) {
-    if (!isActive() || (!force && jobBusy)) return;
-    const serial = ++statusSerial;
-    statusController?.abort();
-    statusController = new AbortController();
-    try {
-      const next = await api.semanticStatus({ signal: statusController.signal });
-      if (canApplyStatus({
-        serial, currentSerial: statusSerial,
-        active: isActive(), busy: jobBusy, force,
-      })) {
-        status = next;
-        statusError = nextStatusError({ currentError: statusError, preserveError });
-      }
-    } catch (error) {
-      if (canApplyStatus({
-        serial, currentSerial: statusSerial,
-        active: isActive(), busy: jobBusy, force,
-      }) && error.name !== "AbortError") {
-        statusError = nextStatusError({
-          currentError: statusError, preserveError, failedError: explain(error),
-        });
-      }
-    }
-  }
-
-  function syncPolling() {
-    const shouldPoll = isActive();
-    if (shouldPoll) {
-      void refreshStatus();
-      if (!pollTimer) pollTimer = setInterval(() => refreshStatus(), 5000);
-    } else {
-      if (pollTimer) clearInterval(pollTimer);
-      pollTimer = null;
-      statusController?.abort();
-    }
-  }
-
-  async function runIndexAction(action) {
-    if (jobBusy || destroyed) return;
-    jobBusy = true;
-    statusError = "";
-    const serial = ++statusSerial;
-    statusController?.abort();
-    let outcome;
-    try {
-      const next = await action();
-      outcome = indexActionOutcome({ destroyed, serial, currentSerial: statusSerial, nextStatus: next });
-    } catch (error) {
-      outcome = indexActionOutcome({ destroyed, serial, currentSerial: statusSerial, errorMessage: explain(error) });
-    }
-    if (outcome.applyStatus) status = outcome.nextStatus;
-    if (outcome.setError) statusError = outcome.error;
-    if (outcome.refresh) await refreshStatus({ force: true, preserveError: true });
-    if (outcome.clearBusy && !destroyed) jobBusy = false;
-  }
-
-  const startIndex = () => runIndexAction(() => api.semanticStart());
-  const stopIndex = () => runIndexAction(() => api.semanticStop());
-
-  async function createEvaluation() {
-    if (!canEvaluate) return;
-    const request = evaluationGate.begin();
-    evaluationBusy = true;
-    evaluationError = "";
-    saveSerial += 1;
-    saveBusy = false;
-    saveError = "";
-    evaluation = null;
-    editingRatings = false;
-    try {
-      const payload = {
-        q: submitted.q, filters: { ...submitted.filters }, person: submitted.person,
-        ...(submitted.generation ? { generation: submitted.generation } : {}),
-        preview: submitted.preview,
-      };
-      const created = await api.semanticEvaluation(payload, { signal: request.signal });
-      applyCurrentResult(request, isActive, created, (value) => {
-        evaluation = value;
-        metricsFresh = true;
-      });
-    } catch (error) {
-      if (request.isCurrent() && error.name !== "AbortError") evaluationError = explain(error);
-    } finally {
-      if (request.isCurrent()) evaluationBusy = false;
-    }
-  }
-
-  function rate(photoId, value) {
-    if (!evaluation || (evaluation.complete && !editingRatings)) return;
-    const nextJudgments = { ...evaluation.judgments, [photoId]: value };
-    evaluation = { ...evaluation, judgments: nextJudgments };
-    saveBusy = true;
-    saveError = "";
-    metricsFresh = false;
-    const id = evaluation.id;
-    const serial = ++saveSerial;
-    queueSave(id, nextJudgments, serial);
-  }
-
-  function queueSave(id, judgments, serial) {
-    saving = saving.then(async () => {
-      if (destroyed) return;
-      let outcome;
-      try {
-        const updated = await api.saveSemanticEvaluation(id, judgments);
-        outcome = saveOutcome({
-          destroyed, currentId: evaluation?.id, id, serial, currentSerial: saveSerial, updated,
-        });
-      } catch (error) {
-        outcome = saveOutcome({
-          destroyed, currentId: evaluation?.id, id, serial, currentSerial: saveSerial,
-          errorMessage: `Your rating could not be saved. ${explain(error)}`,
-        });
-      }
-      if (outcome.applyEvaluation) {
-        evaluation = outcome.evaluation;
-        metricsFresh = true;
-      }
-      if (outcome.setError) saveError = outcome.saveError;
-      if (outcome.clearBusy) saveBusy = false;
-    });
-  }
-
-  function retrySaveRatings() {
-    if (!evaluation || saveBusy) return;
-    saveBusy = true;
-    saveError = "";
-    const serial = ++saveSerial;
-    queueSave(evaluation.id, { ...evaluation.judgments }, serial);
-  }
+  const startIndex = () => controller.startIndex();
+  const stopIndex = () => controller.stopIndex();
+  const createEvaluation = () => controller.createEvaluation(submitted);
+  const rate = (photoId, value) => controller.rate(photoId, value);
+  const retrySaveRatings = () => controller.retrySaveRatings();
 
   function openPhoto(photo, pool) {
     dispatch("select", { id: photo.id, ids: pool.map((item) => item.id), photos: pool });
   }
 
-  function onVisibilityChange() { syncPolling(); }
+  function onVisibilityChange() { controller.syncPolling(); }
 
   onMount(() => {
     document.addEventListener("visibilitychange", onVisibilityChange);
-    syncPolling();
+    controller.syncPolling();
   });
   onDestroy(() => {
     destroyed = true;
     requestSerial++;
-    statusSerial++;
-    saveSerial++;
-    evaluationGate.cancel();
     searchController?.abort();
-    statusController?.abort();
-    if (pollTimer) clearInterval(pollTimer);
+    controller.destroy();
     document.removeEventListener("visibilitychange", onVisibilityChange);
   });
 
@@ -277,11 +156,7 @@
     const key = `${isVisible}:${isHidden}`;
     if (key === lastVisibility) return;
     lastVisibility = key;
-    if (!isVisible || isHidden) {
-      evaluationGate.cancel();
-      evaluationBusy = false;
-    }
-    syncPolling();
+    controller.onVisibilityChange(isVisible, isHidden);
   }
 </script>
 

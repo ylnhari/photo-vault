@@ -23,10 +23,17 @@ export function indexActionOutcome({ destroyed = false, serial = 0, currentSeria
   if (destroyed) {
     return { applyStatus: false, nextStatus: null, setError: false, error: "", refresh: false, clearBusy: false };
   }
-  if (errorMessage) {
-    return { applyStatus: false, nextStatus: null, setError: true, error: errorMessage, refresh: true, clearBusy: true };
-  }
   const current = serial === currentSerial;
+  if (errorMessage) {
+    return {
+      applyStatus: false,
+      nextStatus: null,
+      setError: current,
+      error: current ? errorMessage : "",
+      refresh: current,
+      clearBusy: true,
+    };
+  }
   return {
     applyStatus: current,
     nextStatus: current ? nextStatus : null,
