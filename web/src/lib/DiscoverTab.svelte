@@ -3,7 +3,7 @@
   import { api } from "./api.js";
   import PhotoGrid from "./PhotoGrid.svelte";
   import { createRequestGate } from "./requestGate.js";
-  import { applyCurrentResult, canApplyStatus, nextStatusError } from "./discoverState.js";
+  import { applyCurrentResult, canApplySave, canApplyStatus, nextStatusError } from "./discoverState.js";
 
   export let visible = false;
   const dispatch = createEventDispatcher();
@@ -112,8 +112,10 @@
     return message;
   }
 
+  const isStatusActive = () => visible && !document.hidden && !destroyed;
+
   async function refreshStatus({ force = false, preserveError = false } = {}) {
-    if (!visible || document.hidden || destroyed || (!force && jobBusy)) return;
+    if (!isStatusActive() || (!force && jobBusy)) return;
     const serial = ++statusSerial;
     statusController?.abort();
     statusController = new AbortController();
@@ -121,8 +123,7 @@
       const next = await api.semanticStatus({ signal: statusController.signal });
       if (canApplyStatus({
         serial, currentSerial: statusSerial,
-        active: visible && !document.hidden && !destroyed,
-        busy: jobBusy, force,
+        active: isStatusActive(), busy: jobBusy, force,
       })) {
         status = next;
         statusError = nextStatusError({ currentError: statusError, preserveError });
@@ -130,7 +131,7 @@
     } catch (error) {
       if (canApplyStatus({
         serial, currentSerial: statusSerial,
-        active: !destroyed, busy: jobBusy, force,
+        active: isStatusActive(), busy: jobBusy, force,
       }) && error.name !== "AbortError") {
         statusError = nextStatusError({
           currentError: statusError, preserveError, failedError: explain(error),
@@ -140,7 +141,7 @@
   }
 
   function syncPolling() {
-    const shouldPoll = visible && !document.hidden && !destroyed;
+    const shouldPoll = isStatusActive();
     if (shouldPoll) {
       void refreshStatus();
       if (!pollTimer) pollTimer = setInterval(() => refreshStatus(), 5000);
@@ -167,7 +168,9 @@
         statusError = explain(error);
         await refreshStatus({ force: true, preserveError: true });
       }
-    } finally { jobBusy = false; }
+    } finally {
+      if (!destroyed) jobBusy = false;
+    }
   }
 
   const startIndex = () => runIndexAction(() => api.semanticStart());
@@ -215,17 +218,22 @@
 
   function queueSave(id, judgments, serial) {
     saving = saving.then(async () => {
+      if (destroyed) return;
       try {
         const updated = await api.saveSemanticEvaluation(id, judgments);
-        if (evaluation?.id === id && serial === saveSerial) {
+        if (canApplySave({ destroyed, currentId: evaluation?.id, id, serial, currentSerial: saveSerial })) {
           evaluation = updated;
           metricsFresh = true;
           saveError = "";
         }
       } catch (error) {
-        if (evaluation?.id === id && serial === saveSerial) saveError = `Your rating could not be saved. ${explain(error)}`;
+        if (canApplySave({ destroyed, currentId: evaluation?.id, id, serial, currentSerial: saveSerial })) {
+          saveError = `Your rating could not be saved. ${explain(error)}`;
+        }
       } finally {
-        if (evaluation?.id === id && serial === saveSerial) saveBusy = false;
+        if (canApplySave({ destroyed, currentId: evaluation?.id, id, serial, currentSerial: saveSerial })) {
+          saveBusy = false;
+        }
       }
     });
   }
@@ -252,6 +260,7 @@
     destroyed = true;
     requestSerial++;
     statusSerial++;
+    saveSerial++;
     evaluationGate.cancel();
     searchController?.abort();
     statusController?.abort();

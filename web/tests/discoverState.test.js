@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequestGate } from "../src/lib/requestGate.js";
-import { applyCurrentResult, canApplyStatus, nextStatusError } from "../src/lib/discoverState.js";
+import { applyCurrentResult, canApplySave, canApplyStatus, nextStatusError } from "../src/lib/discoverState.js";
 
 test("late evaluation response cannot replace state after a new search cancels it", async () => {
   const gate = createRequestGate();
@@ -42,4 +42,16 @@ test("fallback status refresh after start/stop failure preserves statusError", (
   assert.equal(nextStatusError({ currentError: "Conflict", preserveError: true, failedError: "Network" }), "Conflict");
   assert.equal(nextStatusError({ currentError: "Conflict", preserveError: false }), "");
   assert.equal(nextStatusError({ currentError: "", preserveError: false, failedError: "Network" }), "Network");
+});
+
+test("refreshStatus error is ignored when tab is hidden or destroyed", () => {
+  assert.equal(canApplyStatus({ serial: 1, currentSerial: 1, active: false, busy: false, force: false }), false);
+  assert.equal(canApplyStatus({ serial: 1, currentSerial: 1, active: false, busy: true, force: true }), false);
+});
+
+test("queueSave does not apply updates after component destroy or saveSerial bump", () => {
+  assert.equal(canApplySave({ destroyed: true, currentId: "eval-1", id: "eval-1", serial: 1, currentSerial: 1 }), false);
+  assert.equal(canApplySave({ destroyed: false, currentId: "eval-1", id: "eval-1", serial: 1, currentSerial: 2 }), false);
+  assert.equal(canApplySave({ destroyed: false, currentId: "eval-2", id: "eval-1", serial: 1, currentSerial: 1 }), false);
+  assert.equal(canApplySave({ destroyed: false, currentId: "eval-1", id: "eval-1", serial: 2, currentSerial: 2 }), true);
 });

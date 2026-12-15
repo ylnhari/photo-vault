@@ -14,3 +14,7 @@ export function nextStatusError({ currentError, preserveError = false, failedErr
   if (failedError) return preserveError && currentError ? currentError : failedError;
   return preserveError ? currentError : "";
 }
+
+export function canApplySave({ destroyed = false, currentId, id, serial, currentSerial }) {
+  return !destroyed && currentId === id && serial === currentSerial;
+}

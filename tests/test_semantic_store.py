@@ -1115,3 +1115,124 @@ def test_status_rollback_runs_on_snapshot_error(semantic_store, monkeypatch):
 
     assert tracked["rollback_calls"] >= 1
     assert tracked["in_tx_at_exit"] is False
+
+
+def test_status_interrupted_branch_reads_single_snapshot_on_commit(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "interrupted-snap.jpg"
+    Image.new("RGB", (4, 4), color=(30, 60, 90)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-1",
+            "generation": generation, "updated_at": time.time() - 700,
+        })
+
+    real_connection = store.connection
+
+    class _CommitHookConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._committed = False
+
+        def commit(self):
+            res = self._inner.commit()
+            if not self._committed:
+                self._committed = True
+                monkeypatch.setattr(store, "connection", real_connection)
+                store.activate(generation, verify_source=True)
+            return res
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def hooked_connection():
+        with real_connection() as conn:
+            yield _CommitHookConn(conn)
+
+    monkeypatch.setattr(store, "connection", hooked_connection)
+
+    res = store.status()
+
+    assert res["job"]["state"] == "interrupted"
+    assert res["ready"] is False
+    assert res["active_generation"] is None
+
+
+def test_status_interrupted_branch_reads_single_snapshot_on_rollback(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "raced-snap.jpg"
+    Image.new("RGB", (4, 4), color=(90, 60, 30)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-1",
+            "generation": generation, "updated_at": time.time() - 700,
+        })
+
+    real_connection = store.connection
+    real_state_get = store.state_get
+    calls = {"job": 0}
+
+    def racy_state_get(conn, key, default=None):
+        val = real_state_get(conn, key, default)
+        if key == "job":
+            calls["job"] += 1
+            if calls["job"] == 1:
+                with closing(sqlite3.connect(store.SEMANTIC_DB_PATH, timeout=20)) as other:
+                    other.execute("BEGIN IMMEDIATE")
+                    updated = dict(val, updated_at=time.time())
+                    other.execute(
+                        "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("job", json.dumps(updated)),
+                    )
+                    other.commit()
+        return val
+
+    class _RollbackHookConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self._saw_immediate = False
+            self._raced = False
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper().startswith("BEGIN IMMEDIATE"):
+                self._saw_immediate = True
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def rollback(self):
+            res = self._inner.rollback()
+            if self._saw_immediate and not self._raced:
+                self._raced = True
+                monkeypatch.setattr(store, "connection", real_connection)
+                monkeypatch.setattr(store, "state_get", real_state_get)
+                store.activate(generation, lease="lease-1", verify_source=True)
+                store.job_update("lease-1", running=False, state="complete")
+            return res
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def hooked_connection():
+        with real_connection() as conn:
+            yield _RollbackHookConn(conn)
+
+    monkeypatch.setattr(store, "connection", hooked_connection)
+    monkeypatch.setattr(store, "state_get", racy_state_get)
+
+    res = store.status()
+
+    assert res["job"]["running"] is True
+    assert res["job"]["state"] == "indexing"
+    assert res["ready"] is False
+    assert res["active_generation"] is None

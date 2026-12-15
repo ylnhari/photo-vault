@@ -290,6 +290,14 @@ def _worker_interrupted(job, proc, proc_lease):
     return _job_timed_out(job) or _dead_worker(job, proc, proc_lease)
 
 
+def _read_status_snapshot(conn):
+    active = state_get(conn, "active")
+    build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
+    build = dict(build_row) if build_row else None
+    expected_catalog = state_get(conn, "catalog:"+active) if active else None
+    return active, build, expected_catalog
+
+
 def status():
     with _process_lock:
         _reap_locked(reap_active=False)
@@ -306,14 +314,13 @@ def status():
                     job.update(running=False, state="interrupted", phase="Resume available")
                     job.pop("lease", None)
                     state_put(conn, "job", job)
+                    active, build, expected_catalog = _read_status_snapshot(conn)
                     conn.commit()
                 else:
+                    active, build, expected_catalog = _read_status_snapshot(conn)
                     conn.rollback()
-                conn.execute("BEGIN")
-            active = state_get(conn, "active")
-            build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
-            build = dict(build_row) if build_row else None
-            expected_catalog = state_get(conn, "catalog:"+active) if active else None
+            else:
+                active, build, expected_catalog = _read_status_snapshot(conn)
         finally:
             if conn.in_transaction:
                 conn.rollback()
