@@ -6,6 +6,10 @@ export function applyCurrentResult(request, isActive, value, apply) {
   return true;
 }
 
+export function isViewActive({ visible, hidden, destroyed }) {
+  return Boolean(visible) && !hidden && !destroyed;
+}
+
 export function canApplyStatus({ serial, currentSerial, active, busy = false, force = false }) {
   return active && serial === currentSerial && (!busy || force);
 }
@@ -15,6 +19,31 @@ export function nextStatusError({ currentError, preserveError = false, failedErr
   return preserveError ? currentError : "";
 }
 
-export function canApplySave({ destroyed = false, currentId, id, serial, currentSerial }) {
-  return !destroyed && currentId === id && serial === currentSerial;
+export function indexActionOutcome({ destroyed = false, serial = 0, currentSerial = 0, nextStatus = null, errorMessage = "" }) {
+  if (destroyed) {
+    return { applyStatus: false, nextStatus: null, setError: false, error: "", refresh: false, clearBusy: false };
+  }
+  if (errorMessage) {
+    return { applyStatus: false, nextStatus: null, setError: true, error: errorMessage, refresh: true, clearBusy: true };
+  }
+  const current = serial === currentSerial;
+  return {
+    applyStatus: current,
+    nextStatus: current ? nextStatus : null,
+    setError: false,
+    error: "",
+    refresh: false,
+    clearBusy: true,
+  };
+}
+
+export function saveOutcome({ destroyed = false, currentId, id, serial, currentSerial, updated = null, errorMessage = "" }) {
+  const current = !destroyed && currentId === id && serial === currentSerial;
+  if (!current) {
+    return { applyEvaluation: false, evaluation: null, setError: false, saveError: "", clearBusy: false };
+  }
+  if (errorMessage) {
+    return { applyEvaluation: false, evaluation: null, setError: true, saveError: errorMessage, clearBusy: true };
+  }
+  return { applyEvaluation: true, evaluation: updated, setError: true, saveError: "", clearBusy: true };
 }
