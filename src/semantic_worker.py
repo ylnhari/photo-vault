@@ -101,6 +101,8 @@ def build(lease):
                     store.write_vectors(identity, fp, image_vectors, caption, joint_vectors, meta, lease=lease)
                 store.commit_member(generation, identity, fp, lease)
                 done += 1
+            except store.BuildConflict:
+                raise
             except Exception as exc:
                 failed += 1
                 # No personal filenames, paths, captions or provider exception
@@ -119,8 +121,16 @@ def build(lease):
         if verified != generation:
             store.job_update(lease, running=False, state="changed", phase="Library changed; resume to refresh")
             return
-        store.activate(generation, lease=lease, verify_source=True)
+        try:
+            store.activate(generation, lease=lease, verify_source=True)
+        except ValueError as exc:
+            if isinstance(exc, store.CatalogChanged) or "Library changed" in str(exc):
+                store.job_update(lease, running=False, state="changed", phase="Library changed; resume to refresh")
+                return
+            raise
         store.job_update(lease, running=False, state="complete", done=done, failed=0, phase="Visual search ready")
+    except store.BuildConflict:
+        return
     except Exception as exc:
         store.job_update(lease, running=False, state="failed", phase="Local indexing could not finish",
                          last_error=type(exc).__name__)

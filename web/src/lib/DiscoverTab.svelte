@@ -81,6 +81,8 @@
     searchBusy = true;
     searchError = "";
     evaluationError = "";
+    saveSerial += 1;
+    saveBusy = false;
     saveError = "";
     evaluation = null;
     editingRatings = false;
@@ -167,6 +169,8 @@
     const request = evaluationGate.begin();
     evaluationBusy = true;
     evaluationError = "";
+    saveSerial += 1;
+    saveBusy = false;
     saveError = "";
     evaluation = null;
     editingRatings = false;

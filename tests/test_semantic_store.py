@@ -1,5 +1,8 @@
+from contextlib import closing
 import json
 import sqlite3
+import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -352,3 +355,163 @@ def test_short_rankings_use_fixed_ten_slot_precision_and_reject_unknown_ids(sema
         ))
     with pytest.raises(ValueError, match="pooled photo"):
         store.evaluation("eval-1", {"unknown-id": 2})
+
+
+def test_status_stale_timeout_clears_lease_and_blocks_old_worker(semantic_store):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "stale-lease",
+            "updated_at": time.time() - 700,
+        })
+
+    result = store.status()
+
+    assert result["job"]["running"] is False
+    assert result["job"]["state"] == "interrupted"
+    assert result["job"].get("lease") is None
+    assert store.job_update("stale-lease", running=False, state="incomplete") is False
+    assert store.status()["job"]["state"] == "interrupted"
+    with pytest.raises(store.BuildConflict):
+        store.write_vectors("orphan", "fp", _unit(), None, _unit(), {}, lease="stale-lease")
+    with pytest.raises(store.BuildConflict):
+        store.commit_member("gen", "orphan", "fp", "stale-lease")
+
+
+def test_status_stale_check_rechecks_under_begin_immediate(semantic_store, monkeypatch):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "live-lease",
+            "updated_at": time.time() - 700,
+        })
+
+    real_state_get = store.state_get
+    calls = {"job": 0}
+
+    def racy_state_get(conn, key, default=None):
+        value = real_state_get(conn, key, default)
+        if key == "job":
+            calls["job"] += 1
+            if calls["job"] == 1:
+                with closing(sqlite3.connect(store.SEMANTIC_DB_PATH, timeout=20)) as other:
+                    other.execute("BEGIN IMMEDIATE")
+                    updated = dict(value, updated_at=time.time())
+                    other.execute(
+                        "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("job", json.dumps(updated)),
+                    )
+                    other.commit()
+        return value
+
+    monkeypatch.setattr(store, "state_get", racy_state_get)
+
+    result = store.status()
+
+    assert calls["job"] == 2
+    assert result["job"]["running"] is True
+    assert result["job"]["state"] == "indexing"
+    assert result["job"].get("lease") == "live-lease"
+
+
+def test_activate_does_not_hold_catalog_write_lock_during_fingerprinting(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "unlocked.jpg"
+    Image.new("RGB", (4, 4), color=(20, 40, 60)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    real_fp = store.fingerprint
+    checked = []
+
+    def unlocked_fp(identity, item_row, *, stat=True):
+        with closing(sqlite3.connect(store.IMAGE_CATALOG_PATH, timeout=0.05)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        checked.append(identity)
+        return real_fp(identity, item_row, stat=stat)
+
+    monkeypatch.setattr(store, "fingerprint", unlocked_fp)
+
+    store.activate(generation, verify_source=True)
+
+    assert checked == ["one"]
+    assert store.status()["ready"] is True
+
+
+def test_activate_detects_concurrent_catalog_write_during_fingerprinting(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "concurrent.jpg"
+    Image.new("RGB", (4, 4), color=(80, 40, 20)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    real_fp = store.fingerprint
+
+    def mutating_fp(identity, item_row, *, stat=True):
+        fp = real_fp(identity, item_row, stat=stat)
+        with closing(sqlite3.connect(store.IMAGE_CATALOG_PATH, timeout=0.05)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute(
+                "INSERT OR REPLACE INTO images(id,data_json) VALUES (?,?)",
+                ("two", json.dumps(_row("two"))),
+            )
+            other.commit()
+        return fp
+
+    monkeypatch.setattr(store, "fingerprint", mutating_fp)
+
+    with pytest.raises(store.CatalogChanged, match="Library changed before index publication"):
+        store.activate(generation, verify_source=True)
+    assert store.status()["ready"] is False
+
+
+def test_start_env_allowlist_keeps_cache_vars_and_drops_secrets(semantic_store, monkeypatch):
+    store = semantic_store
+    captured = {}
+
+    monkeypatch.setenv("HOME", "/synthetic/home")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/synthetic/xdg-cache")
+    monkeypatch.setenv("HF_HOME", "/synthetic/hf-cache")
+    monkeypatch.setenv("TORCH_HOME", "/synthetic/torch-cache")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-secret-do-not-pass")
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: captured.update(env=kwargs["env"]) or object())
+
+    store.start()
+
+    assert captured["env"]["HOME"] == "/synthetic/home"
+    assert captured["env"]["XDG_CACHE_HOME"] == "/synthetic/xdg-cache"
+    assert captured["env"]["HF_HOME"] == "/synthetic/hf-cache"
+    assert captured["env"]["TORCH_HOME"] == "/synthetic/torch-cache"
+    assert "GEMINI_API_KEY" not in captured["env"]
+
+
+def test_legacy_search_handles_deleted_item_between_search_and_snapshot(semantic_store, monkeypatch):
+    store = semantic_store
+    rows = {"keep": _row("keep"), "gone": _row("gone")}
+    generation = _seed_generation(store, rows, vectors={
+        identity: {"image": [_unit()], "caption": _unit(), "joint": [_unit()]}
+        for identity in rows
+    })
+    store.activate(generation)
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+    real_snapshot = store.snapshot
+    calls = {"count": 0}
+
+    def racy_snapshot(gen):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            _catalog_write(store, {"keep": _row("keep")})
+            store._snapshot_cache = None
+        return real_snapshot(gen)
+
+    monkeypatch.setattr(store, "snapshot", racy_snapshot)
+
+    result = store.legacy_search("bicycle")
+
+    assert result["ids"] == [["keep"]]
+    assert [item["id"] for item in result["metadatas"][0]] == ["keep"]

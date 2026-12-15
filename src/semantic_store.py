@@ -45,6 +45,10 @@ class BuildConflict(RuntimeError):
     pass
 
 
+class CatalogChanged(ValueError):
+    pass
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
                                      separators=(",", ":")).encode()).hexdigest()
@@ -191,8 +195,13 @@ def status():
     with connection() as conn:
         job = state_get(conn, "job", {})
         if job.get("running") and time.time()-job.get("updated_at", 0) > 600:
-            job.update(running=False, state="interrupted", phase="Resume available")
-            state_put(conn, "job", job)
+            conn.rollback()
+            conn.execute("BEGIN IMMEDIATE")
+            job = state_get(conn, "job", {})
+            if job.get("running") and time.time()-job.get("updated_at", 0) > 600:
+                job.update(running=False, state="interrupted", phase="Resume available")
+                job.pop("lease", None)
+                state_put(conn, "job", job)
         active = state_get(conn, "active")
         build = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
         expected_catalog = state_get(conn, "catalog:"+active) if active else None
@@ -229,7 +238,11 @@ def start():
                                 "phase": "Preparing library", "updated_at": time.time()})
     # Inference process inherits no provider credentials. It has an independent
     # model and low process priority so indexing cannot hold up query inference.
-    keep = {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"}
+    keep = {
+        "SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP",
+        "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "HOME", "XDG_CACHE_HOME", "HF_HOME", "TORCH_HOME",
+    }
     env = {k: v for k, v in os.environ.items() if k.upper() in keep}
     env.update({"PHOTO_VAULT_DATA_DIR": DATA_DIR, "PHOTO_VAULT_ENV_FILE": "-",
                 "PYTHONPATH": os.path.dirname(__file__), "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -243,9 +256,11 @@ def start():
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         with connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             job = state_get(conn, "job", {})
             if job.get("lease") == lease:
                 job.update(running=False, state="failed", phase="Could not start local worker")
+                job.pop("lease", None)
                 state_put(conn, "job", job)
         raise SemanticUnavailable("Could not start local indexing worker") from None
     return status()
@@ -265,9 +280,11 @@ def job_update(lease, **values):
     with connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = state_get(conn, "job", {})
-        if job.get("lease") != lease:
+        if not lease or job.get("lease") != lease or not job.get("running"):
             return False
         job.update(values, updated_at=time.time())
+        if values.get("running") is False:
+            job.pop("lease", None)
         state_put(conn, "job", job)
         return not job.get("stop_requested", False)
 
@@ -351,27 +368,64 @@ def stable_catalog():
         conn.close()
 
 
+def _check_build_ready(conn, generation):
+    build = conn.execute("SELECT * FROM builds WHERE generation=?", (generation,)).fetchone()
+    actual = conn.execute("SELECT count(*) FROM members m JOIN vectors v ON m.id=v.id AND m.fingerprint=v.fingerprint WHERE generation=?",
+                          (generation,)).fetchone()[0]
+    if not build or build["profile"] != profile() or actual != build["expected"] or actual == 0:
+        raise ValueError("Cannot activate an incomplete or incompatible index")
+    invalid = conn.execute("SELECT count(*) FROM members m JOIN vectors v ON m.id=v.id AND m.fingerprint=v.fingerprint WHERE generation=? AND (v.frames<1 OR length(v.image)!=v.frames*? OR length(v.joint)!=v.frames*? OR (v.caption IS NOT NULL AND length(v.caption)!=?))",
+                           (generation, SEMANTIC_DIMENSION*4, SEMANTIC_DIMENSION*4, SEMANTIC_DIMENSION*4)).fetchone()[0]
+    if invalid:
+        raise ValueError("Cannot activate invalid vector rows")
+
+
 def activate(generation, lease=None, verify_source=False):
-    with stable_catalog() as source, connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    if not verify_source:
+        with connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _check_lease(conn, lease)
+            _check_build_ready(conn, generation)
+            conn.execute("UPDATE builds SET status='ready' WHERE generation=?", (generation,))
+            state_put(conn, "active", generation)
+        return
+    with connection() as conn:
         _check_lease(conn, lease)
-        build = conn.execute("SELECT * FROM builds WHERE generation=?", (generation,)).fetchone()
-        actual = conn.execute("SELECT count(*) FROM members m JOIN vectors v ON m.id=v.id AND m.fingerprint=v.fingerprint WHERE generation=?",
-                              (generation,)).fetchone()[0]
-        if not build or build["profile"] != profile() or actual != build["expected"] or actual == 0:
-            raise ValueError("Cannot activate an incomplete or incompatible index")
-        invalid = conn.execute("SELECT count(*) FROM members m JOIN vectors v ON m.id=v.id AND m.fingerprint=v.fingerprint WHERE generation=? AND (v.frames<1 OR length(v.image)!=v.frames*? OR length(v.joint)!=v.frames*? OR (v.caption IS NOT NULL AND length(v.caption)!=?))",
-                               (generation, SEMANTIC_DIMENSION*4, SEMANTIC_DIMENSION*4, SEMANTIC_DIMENSION*4)).fetchone()[0]
-        if invalid:
-            raise ValueError("Cannot activate invalid vector rows")
-        if verify_source:
-            rows = {identity: json.loads(raw) for identity, raw in source.execute("SELECT id,data_json FROM images ORDER BY id")} if source else {}
-            fresh = [(identity, fingerprint(identity, row)) for identity, row in rows.items()]
-            if digest([profile(), fresh]) != generation:
-                raise ValueError("Library changed before index publication")
-            state_put(conn, "catalog:"+generation, catalog_signature(rows))
-        conn.execute("UPDATE builds SET status='ready' WHERE generation=?", (generation,))
-        state_put(conn, "active", generation)
+        _check_build_ready(conn, generation)
+    # Fingerprint outside any catalog.db write lock so concurrent catalog writes
+    # are never blocked by full-library stats; re-verify cheaply under the lock.
+    source = sqlite3.connect(IMAGE_CATALOG_PATH, timeout=20) if os.path.exists(IMAGE_CATALOG_PATH) else None
+    try:
+        if source is not None:
+            source.execute("BEGIN")
+            rows = {identity: json.loads(raw) for identity, raw in source.execute("SELECT id,data_json FROM images ORDER BY id")}
+            version = source.execute("PRAGMA data_version").fetchone()[0]
+            source.rollback()
+        else:
+            rows = {}
+            version = None
+        fresh = [(identity, fingerprint(identity, row)) for identity, row in rows.items()]
+        if digest([profile(), fresh]) != generation:
+            raise CatalogChanged("Library changed before index publication")
+        sig = catalog_signature(rows)
+        with connection() as conn:
+            if source is not None:
+                source.execute("BEGIN IMMEDIATE")
+                source.execute("SELECT 1 FROM images LIMIT 1").fetchone()
+                if source.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise CatalogChanged("Library changed before index publication")
+            elif os.path.exists(IMAGE_CATALOG_PATH):
+                raise CatalogChanged("Library changed before index publication")
+            conn.execute("BEGIN IMMEDIATE")
+            _check_lease(conn, lease)
+            _check_build_ready(conn, generation)
+            state_put(conn, "catalog:"+generation, sig)
+            conn.execute("UPDATE builds SET status='ready' WHERE generation=?", (generation,))
+            state_put(conn, "active", generation)
+    finally:
+        if source is not None:
+            source.rollback()
+            source.close()
 
 
 def validate_filters(filters):
@@ -634,7 +688,7 @@ def legacy_search(q, filters=None, person=None, top_k=60):
     """Make existing Smart Search use the verified complete composite index."""
     result = search(q, filters=filters, person=person, top_k=min(top_k, 250))
     meta = {item["id"]: item for item in snapshot(result["generation"])["metas"]}
-    identities = [item["id"] for item in result["results"]]
+    identities = [item["id"] for item in result["results"] if item["id"] in meta]
     return {"ids": [identities], "metadatas": [[meta[identity] for identity in identities]],
             "stale": result["stale"], "stale_skipped": result["stale_skipped"],
             "indexed": result["indexed"], "total": result["total"],
