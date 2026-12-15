@@ -5,3 +5,12 @@ export function applyCurrentResult(request, isActive, value, apply) {
   apply(value);
   return true;
 }
+
+export function canApplyStatus({ serial, currentSerial, active, busy = false, force = false }) {
+  return active && serial === currentSerial && (!busy || force);
+}
+
+export function nextStatusError({ currentError, preserveError = false, failedError = "" }) {
+  if (failedError) return preserveError && currentError ? currentError : failedError;
+  return preserveError ? currentError : "";
+}

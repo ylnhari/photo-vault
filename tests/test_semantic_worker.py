@@ -1,4 +1,5 @@
 from contextlib import closing
+import io
 import json
 import sqlite3
 import sys
@@ -105,12 +106,20 @@ def _write_catalog(store, rows):
         conn.commit()
 
 
-def test_build_complete(worker_env):
+def test_build_complete(worker_env, monkeypatch):
     store, worker, tmp_path = worker_env.store, worker_env.worker, worker_env.tmp_path
     _write_catalog(store, {
         "p1": _make_photo(tmp_path, "p1", "red bicycle"),
         "p2": _make_photo(tmp_path, "p2", "blue lake"),
     })
+    real_fp = store.fingerprint
+    fp_calls = []
+
+    def counted_fp(identity, row, *, stat=True):
+        fp_calls.append(identity)
+        return real_fp(identity, row, stat=stat)
+
+    monkeypatch.setattr(store, "fingerprint", counted_fp)
     lease = _seed_lease(store)
 
     worker.build(lease)
@@ -123,6 +132,7 @@ def test_build_complete(worker_env):
     assert status["job"]["failed"] == 0
     assert status["job"].get("lease") is None
     assert status["index"] == {"photos": 2, "videos": 0, "total": 2}
+    assert len(fp_calls) == 6
 
 
 def test_build_empty(worker_env):
@@ -324,3 +334,56 @@ def test_build_stops_on_build_conflict_when_lease_replaced(worker_env):
     assert status["job"]["running"] is True
     assert status["job"]["state"] == "indexing"
     assert status["job"]["lease"] == "lease-2"
+
+
+def test_build_video_frame_checkpoint_and_resume(worker_env, monkeypatch):
+    import video
+
+    store, worker, tmp_path = worker_env.store, worker_env.worker, worker_env.tmp_path
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"synthetic video")
+
+    def _jpeg_bytes(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), color=color).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    frames = {0.5: _jpeg_bytes((10, 20, 30)), 1.5: _jpeg_bytes((40, 50, 60))}
+    monkeypatch.setattr(video, "search_timestamps", lambda _path, fps=2.0: [0.5, 1.5])
+    monkeypatch.setattr(video, "search_frame", lambda _path, ts: frames[ts])
+
+    _write_catalog(store, {
+        "v1": {
+            "path": str(clip),
+            "filename": "clip.mp4",
+            "media_type": "video",
+            "caption_json": json.dumps({"caption": "sunset waves", "weather": "sunny"}),
+            "metadata": {},
+        }
+    })
+
+    lease1 = _seed_lease(store, lease="lease-video-1")
+    worker_env.on_encode.append(lambda _payload, count: store.stop() if count == 3 else None)
+
+    worker.build(lease1)
+
+    stopped = store.status()
+    assert stopped["ready"] is False
+    assert stopped["job"]["running"] is False
+    assert stopped["job"]["state"] == "stopped"
+    with store.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM frame_cache").fetchone()[0] == 1
+
+    worker_env.encode_calls.clear()
+    worker_env.on_encode.clear()
+    lease2 = _seed_lease(store, lease="lease-video-2")
+
+    worker.build(lease2)
+
+    resumed = store.status()
+    assert resumed["ready"] is True
+    assert resumed["job"]["state"] == "complete"
+    assert resumed["index"] == {"photos": 0, "videos": 1, "total": 1}
+    assert len(worker_env.encode_calls) == 3
+    with store.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM frame_cache").fetchone()[0] == 2

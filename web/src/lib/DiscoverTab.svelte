@@ -3,7 +3,7 @@
   import { api } from "./api.js";
   import PhotoGrid from "./PhotoGrid.svelte";
   import { createRequestGate } from "./requestGate.js";
-  import { applyCurrentResult } from "./discoverState.js";
+  import { applyCurrentResult, canApplyStatus, nextStatusError } from "./discoverState.js";
 
   export let visible = false;
   const dispatch = createEventDispatcher();
@@ -54,7 +54,7 @@
   $: coverage = searchMeta && Number(searchMeta.total) > 0
     ? Math.min(100, Math.round((Number(searchMeta.indexed) / Number(searchMeta.total)) * 100))
     : 0;
-  $: canEvaluate = !!submitted && !evaluationBusy && !searchBusy;
+  $: canEvaluate = !!submitted && !evaluationBusy && !searchBusy && !searchError;
 
   function requestPayload() {
     return {
@@ -112,19 +112,30 @@
     return message;
   }
 
-  async function refreshStatus() {
-    if (!visible || document.hidden || destroyed) return;
+  async function refreshStatus({ force = false, preserveError = false } = {}) {
+    if (!visible || document.hidden || destroyed || (!force && jobBusy)) return;
     const serial = ++statusSerial;
     statusController?.abort();
     statusController = new AbortController();
     try {
       const next = await api.semanticStatus({ signal: statusController.signal });
-      if (serial === statusSerial && visible && !document.hidden) {
+      if (canApplyStatus({
+        serial, currentSerial: statusSerial,
+        active: visible && !document.hidden && !destroyed,
+        busy: jobBusy, force,
+      })) {
         status = next;
-        statusError = "";
+        statusError = nextStatusError({ currentError: statusError, preserveError });
       }
     } catch (error) {
-      if (serial === statusSerial && error.name !== "AbortError") statusError = explain(error);
+      if (canApplyStatus({
+        serial, currentSerial: statusSerial,
+        active: !destroyed, busy: jobBusy, force,
+      }) && error.name !== "AbortError") {
+        statusError = nextStatusError({
+          currentError: statusError, preserveError, failedError: explain(error),
+        });
+      }
     }
   }
 
@@ -132,7 +143,7 @@
     const shouldPoll = visible && !document.hidden && !destroyed;
     if (shouldPoll) {
       void refreshStatus();
-      if (!pollTimer) pollTimer = setInterval(refreshStatus, 5000);
+      if (!pollTimer) pollTimer = setInterval(() => refreshStatus(), 5000);
     } else {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = null;
@@ -140,29 +151,27 @@
     }
   }
 
-  async function startIndex() {
-    if (jobBusy) return;
+  async function runIndexAction(action) {
+    if (jobBusy || destroyed) return;
     jobBusy = true;
     statusError = "";
+    const serial = ++statusSerial;
+    statusController?.abort();
     try {
-      status = await api.semanticStart();
+      const next = await action();
+      if (canApplyStatus({ serial, currentSerial: statusSerial, active: !destroyed })) {
+        status = next;
+      }
     } catch (error) {
-      statusError = explain(error);
-      await refreshStatus();
+      if (!destroyed) {
+        statusError = explain(error);
+        await refreshStatus({ force: true, preserveError: true });
+      }
     } finally { jobBusy = false; }
   }
 
-  async function stopIndex() {
-    if (jobBusy) return;
-    jobBusy = true;
-    statusError = "";
-    try {
-      status = await api.semanticStop();
-    } catch (error) {
-      statusError = explain(error);
-      await refreshStatus();
-    } finally { jobBusy = false; }
-  }
+  const startIndex = () => runIndexAction(() => api.semanticStart());
+  const stopIndex = () => runIndexAction(() => api.semanticStop());
 
   async function createEvaluation() {
     if (!canEvaluate) return;
