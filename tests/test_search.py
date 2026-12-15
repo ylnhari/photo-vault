@@ -79,9 +79,40 @@ def test_where_coerces_person_count_to_int():
     assert result == {"person_count": {"$eq": 2}}
 
 
-def test_where_skips_unparseable_person_count():
+def test_where_rejects_unparseable_person_count():
     from search import build_where_clause
-    assert build_where_clause({"person_count": "many"}) is None
+    with pytest.raises(ValueError, match="person_count"):
+        build_where_clause({"person_count": "many"})
+
+
+def test_where_rejects_unsupported_filter_key():
+    from search import build_where_clause
+    with pytest.raises(ValueError, match="unsupported search filter"):
+        build_where_clause({"embedding_model": "other-model"})
+
+
+@pytest.mark.parametrize("filters", [
+    {"person_count": -1},
+    {"person_count": True},
+    {"year": 2024},
+    {"year": "24"},
+    {"month": "13"},
+    {"month": "1"},
+])
+def test_where_rejects_malformed_values(filters):
+    from search import build_where_clause
+    with pytest.raises(ValueError):
+        build_where_clause(filters)
+
+
+def test_where_preserves_zero_person_count_and_unknown_date_values():
+    from search import build_where_clause
+    result = build_where_clause({"person_count": "0", "year": "unknown", "month": "unknown"})
+    assert result == {"$and": [
+        {"person_count": {"$eq": 0}},
+        {"year": {"$eq": "unknown"}},
+        {"month": {"$eq": "unknown"}},
+    ]}
 
 
 # ── search_images ─────────────────────────────────────────────────────────────
@@ -164,25 +195,25 @@ def test_search_no_where_when_all_filters():
     assert call_kwargs.get("where") is None
 
 
-def test_search_falls_back_when_where_clause_fails():
-    """Only a recognizably malformed/unsupported filter (ValueError or
-    ChromaDB's InvalidArgumentError) triggers the unfiltered fallback — and
-    the result is marked so callers know the filter did NOT actually apply."""
+@pytest.mark.parametrize("filter_error", [
+    ValueError("invalid where"),
+    __import__("chromadb.errors", fromlist=["InvalidArgumentError"]).InvalidArgumentError("invalid where"),
+])
+def test_search_never_retries_without_where_when_provider_rejects_filter(filter_error):
+    """A provider filter rejection propagates; it never triggers a broader retry."""
     from search import search_images
     mock_col = MagicMock()
     mock_col.count.return_value = 5
-    mock_col.query.side_effect = [ValueError("invalid where"), {"ids": [["id1"]], "metadatas": [[{}]]}]
-    mock_client = MagicMock()
-    mock_client.get_or_create_collection.return_value = mock_col
+    mock_col.query.side_effect = filter_error
 
     with patch("search.db.collection", return_value=mock_col), \
          patch("search.get_active_model", return_value="test-model"), \
-         patch("search.get_embedding", return_value=([0.1], "test-model", "lm_studio")):
-        result = search_images("beach", filters={"weather": "sunny"})
+         patch("search.get_embedding", return_value=([0.1], "test-model", "lm_studio")), \
+         pytest.raises(type(filter_error)):
+        search_images("beach", filters={"weather": "sunny"})
 
-    assert mock_col.query.call_count == 2
-    assert result is not None
-    assert result.get("filter_error") is True
+    assert mock_col.query.call_count == 1
+    assert mock_col.query.call_args.kwargs["where"] == {"weather": {"$eq": "sunny"}}
 
 
 def test_search_propagates_non_filter_errors():

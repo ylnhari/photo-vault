@@ -1005,13 +1005,16 @@ _MAX_RESULT_LIMIT = 500
 def _search_response(res: dict | None) -> dict:
     metas = res.get("metadatas", [[]])[0] if res else []
     ids = res.get("ids", [[]])[0] if res else []
-    missing = _missing_ids_cached()
+    missing = set() if res and res.get("search_engine") == "local_multimodal" else _missing_ids_cached()
     out = {"results": [_card(i, m, missing) for i, m in zip(ids, metas)]}
     if res:
         if res.get("person_not_found"):
             out["person_not_found"] = True
         if res.get("filter_error"):
             out["filter_error"] = True
+        for key in ("stale", "stale_skipped", "indexed", "total", "search_engine"):
+            if key in res:
+                out[key] = res[key]
     return out
 
 
@@ -1030,13 +1033,19 @@ def search(
         try:
             parsed = json.loads(filters)
             if isinstance(parsed, dict):
-                filters_in = {k: v for k, v in parsed.items() if v and v != "All"}
+                filters_in = {k: v for k, v in parsed.items() if v not in (None, "", "All")}
+            else:
+                raise HTTPException(400, "filters must be a JSON object")
         except json.JSONDecodeError:
             raise HTTPException(400, "filters must be a JSON object")
     # Pass q through as-is: an empty q with a person set is the person-only
     # browse path (all their photos), which coercing q to "photo" would disable.
     try:
-        res = search_images(q, top_k=top_k, filters=filters_in, person=person or None)
+        res = _smart_search(q, top_k=top_k, filters=filters_in, person=person or None)
+    except ValueError as exc:
+        raise HTTPException(422, "Search filters are invalid or unsupported") from exc
+    except HTTPException:
+        raise
     except Exception as e:
         if not isinstance(e, import_module("search").SearchUnavailableError):
             raise
@@ -1051,20 +1060,107 @@ class SearchReq(BaseModel):
     top_k: int = Field(200, ge=1, le=_MAX_RESULT_LIMIT)
 
 
+def _smart_search(q, top_k=200, filters=None, person=None):
+    # Check the lightweight local generation marker before importing legacy
+    # Chroma/face/provider modules. Ready visual search keeps its fast path.
+    module = import_module("semantic_store")
+    if q.strip() and module.has_active_index():
+        try:
+            return module.legacy_search(q, filters, person, top_k)
+        except module.SemanticUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+    return search_images(q, top_k=top_k, filters=filters, person=person)
+
+
 @app.post("/api/search")
 def search_post(body: SearchReq):
     q = body.q or ""
     person = body.person or None
     filters_in = {
-        k: v for k, v in (body.filters or {}).items() if v and v != "All"
+        k: v for k, v in (body.filters or {}).items() if v not in (None, "", "All")
     }
     try:
-        res = search_images(q, top_k=body.top_k, filters=filters_in, person=person)
+        res = _smart_search(q, top_k=body.top_k, filters=filters_in, person=person)
+    except ValueError as exc:
+        raise HTTPException(422, "Search filters are invalid or unsupported") from exc
+    except HTTPException:
+        raise
     except Exception as e:
         if not isinstance(e, import_module("search").SearchUnavailableError):
             raise
         raise HTTPException(503, f"search is temporarily unavailable: {e}")
     return _search_response(res)
+
+
+class SemanticSearchReq(BaseModel):
+    q: str = Field(min_length=1, max_length=500)
+    mode: str = "combined"
+    filters: dict = Field(default_factory=dict)
+    person: str | None = Field(None, max_length=200)
+    top_k: int = Field(60, ge=1, le=250)
+    generation: str | None = Field(None, max_length=64)
+    preview: bool = False
+
+
+class SemanticJudgmentsReq(BaseModel):
+    judgments: dict = Field(default_factory=dict)
+
+
+def _semantic_call(name, *args, **kwargs):
+    module = import_module("semantic_store")
+    try:
+        return getattr(module, name)(*args, **kwargs)
+    except module.BuildConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except module.SemanticUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(404, "Evaluation not found") from exc
+
+
+@app.get("/api/semantic/status")
+def semantic_status():
+    result = _semantic_call("status")
+    if result.get("ready"):
+        import_module("semantic_store").warm_query_async()
+    return result
+
+
+@app.post("/api/semantic/start")
+def semantic_start():
+    result = _semantic_call("start")
+    import_module("semantic_store").warm_query_async()
+    return result
+
+
+@app.post("/api/semantic/stop")
+def semantic_stop():
+    return _semantic_call("stop")
+
+
+@app.post("/api/semantic/search")
+def semantic_search(body: SemanticSearchReq):
+    return _semantic_call("search", body.q, mode=body.mode, filters=body.filters,
+                          person=body.person, top_k=body.top_k,
+                          generation=body.generation, preview=body.preview)
+
+
+@app.post("/api/semantic/evaluation")
+def semantic_evaluation_create(body: SemanticSearchReq):
+    return _semantic_call("create_evaluation", body.q, filters=body.filters,
+                          person=body.person, generation=body.generation, preview=body.preview)
+
+
+@app.get("/api/semantic/evaluation/{evaluation_id}")
+def semantic_evaluation_get(evaluation_id: str):
+    return _semantic_call("evaluation", evaluation_id)
+
+
+@app.put("/api/semantic/evaluation/{evaluation_id}")
+def semantic_evaluation_save(evaluation_id: str, body: SemanticJudgmentsReq):
+    return _semantic_call("evaluation", evaluation_id, body.judgments)
 
 
 def _missing_ids_cached() -> set | None:

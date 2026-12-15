@@ -100,6 +100,15 @@ export const api = {
   filters: (options) => j("GET", "/api/filters", undefined, options),
   search: (q, filters, person, top_k = 200, options) =>
     j("POST", "/api/search", { q, filters, person, top_k }, options),
+  semanticStatus: (options) => j("GET", "/api/semantic/status", undefined, options),
+  semanticStart: (options) => j("POST", "/api/semantic/start", {}, options),
+  semanticStop: (options) => j("POST", "/api/semantic/stop", {}, options),
+  semanticSearch: (payload, options) => j("POST", "/api/semantic/search", payload, options),
+  semanticEvaluation: (payload, options) => j("POST", "/api/semantic/evaluation", payload, options),
+  getSemanticEvaluation: (id, options) =>
+    j("GET", `/api/semantic/evaluation/${encodeURIComponent(id)}`, undefined, options),
+  saveSemanticEvaluation: (id, judgments, options) =>
+    j("PUT", `/api/semantic/evaluation/${encodeURIComponent(id)}`, { judgments }, options),
   library: (params = {}, options) => {
     const query = new URLSearchParams();
     for (const key of ["offset", "limit", "q", "media_type", "year", "text_scope", "date_from", "date_to", "month", "day", "photo_type", "scene", "weather", "occasion", "time_of_day", "camera", "has_text", "has_location", "has_caption", "sort"]) {

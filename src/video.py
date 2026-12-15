@@ -18,6 +18,7 @@ import tempfile
 
 import json
 import shutil
+import math
 
 _FFMPEG_EXE: str | None = None
 _FFPROBE_EXE: str | None = None
@@ -292,6 +293,34 @@ def extract_frames(path: str, count: int = 4) -> list[bytes]:
     count = max(1, count)
     duration = (probe(path) or {}).get("duration_s") or 0.0
     return _extract_at_timestamps(path, _uniform_timestamps(duration, count))
+
+
+def search_timestamps(path: str, fps: float = 2.0) -> list[float]:
+    """Cover the whole clip regularly, adding detected scene transitions.
+
+    Search indexing is not capped to a handful of representative frames. It
+    remains sampled coverage, not every source frame or an action recognizer.
+    """
+    if not math.isfinite(fps) or fps <= 0 or fps > 30:
+        raise ValueError("Search sampling rate must be between 0 and 30 fps")
+    duration = (probe(path) or {}).get("duration_s") or 0
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Video duration is unavailable for complete sampling")
+    regular = [round(min(duration-0.001, (index+0.5)/fps), 3)
+               for index in range(max(1, math.ceil(duration*fps)))]
+    # Include every detected cut in this bounded-duration extraction, rather
+    # than thinning a montage to eight frames. Offset slightly past the cut.
+    cuts = _scene_timestamps(path, threshold=0.3, limit=max(60, math.ceil(duration*30)))
+    return sorted({max(0.0, stamp) for stamp in regular} |
+                  {max(0.0, round(min(duration-0.001, stamp+0.05), 3)) for stamp in cuts if 0 <= stamp < duration})
+
+
+def search_frame(path: str, timestamp: float) -> bytes:
+    """Decode one timestamp. Missing samples are failures, never silently gaps."""
+    frames = _extract_at_timestamps(path, [timestamp])
+    if len(frames) != 1:
+        raise ValueError("A sampled video frame could not be decoded")
+    return frames[0]
 
 
 def _scene_timestamps(path: str, threshold: float = 0.3, limit: int = 60) -> list[float]:

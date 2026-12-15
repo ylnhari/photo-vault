@@ -1,0 +1,517 @@
+from contextlib import closing
+import json
+import sqlite3
+import subprocess
+import time
+
+import numpy as np
+import pytest
+
+
+@pytest.fixture
+def semantic_store(tmp_path, monkeypatch):
+    import semantic_store as store
+
+    monkeypatch.setattr(store, "SEMANTIC_DB_PATH", str(tmp_path / "semantic.db"))
+    monkeypatch.setattr(store, "IMAGE_CATALOG_PATH", str(tmp_path / "catalog.db"))
+    monkeypatch.setattr(store, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(store, "SEMANTIC_DIMENSION", 768)
+    monkeypatch.setattr(store, "SEMANTIC_MODEL", "synthetic-model")
+    monkeypatch.setattr(store, "SEMANTIC_REVISION", "synthetic-revision")
+    monkeypatch.setattr(store, "_snapshot_cache", None)
+    monkeypatch.setattr(store, "_catalog_signature_cache", None)
+    monkeypatch.setattr(store, "document_text", lambda row: row.get("caption_json", ""))
+    with sqlite3.connect(store.IMAGE_CATALOG_PATH) as conn:
+        conn.execute("CREATE TABLE images (id TEXT PRIMARY KEY, data_json TEXT NOT NULL)")
+    return store
+
+
+def _row(identity, *, caption="a red bicycle", weather="sunny", media_type="image"):
+    return {
+        "path": f"synthetic://{identity}",
+        "filename": f"{identity}.jpg",
+        "media_type": media_type,
+        "caption_json": json.dumps({"caption": caption, "weather": weather}),
+        "metadata": {},
+    }
+
+
+def _catalog_write(store, rows):
+    with sqlite3.connect(store.IMAGE_CATALOG_PATH) as conn:
+        conn.execute("DELETE FROM images")
+        conn.executemany(
+            "INSERT OR REPLACE INTO images(id,data_json) VALUES (?,?)",
+            [(identity, json.dumps(row)) for identity, row in rows.items()],
+        )
+
+
+def _unit(axis=0, *, sign=1.0):
+    vector = np.zeros(768, dtype=np.float32)
+    vector[axis] = sign
+    return vector
+
+
+def _seed_generation(store, rows, vectors=None, *, expected=None, status="building", stat=False):
+    vectors = vectors or {}
+    _catalog_write(store, rows)
+    fingerprints = [
+        (identity, store.fingerprint(identity, row, stat=stat))
+        for identity, row in sorted(rows.items())
+    ]
+    generation = store.digest([store.profile(), fingerprints])
+    expected = len(rows) if expected is None else expected
+    photos = sum(row.get("media_type") != "video" for row in rows.values())
+    with store.connection() as conn:
+        conn.execute(
+            "INSERT INTO builds VALUES (?,?,?,?,?,?,?)",
+            (generation, store.profile(), status, expected, photos,
+             expected - photos, 1.0),
+        )
+    for identity, row in rows.items():
+        vectors_for_row = vectors.get(identity, {})
+        fp = dict(fingerprints)[identity]
+        store.write_vectors(
+            identity, fp,
+            vectors_for_row.get("image", [_unit()]),
+            vectors_for_row.get("caption"),
+            vectors_for_row.get("joint", vectors_for_row.get("image", [_unit()])),
+            store.metadata(identity, row),
+        )
+        with store.connection() as conn:
+            conn.execute("INSERT INTO members VALUES (?,?,?)", (generation, identity, fp))
+    return generation
+
+
+def test_activate_requires_complete_generation_and_keeps_partial_unready(semantic_store):
+    store = semantic_store
+    generation = _seed_generation(
+        store, {"one": _row("one")}, expected=2, status="building"
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        store.activate(generation)
+    assert store.status()["ready"] is False
+
+
+def test_activate_accepts_complete_generation(semantic_store):
+    store = semantic_store
+    generation = _seed_generation(store, {"one": _row("one")})
+    store.activate(generation)
+    assert store.status()["ready"] is True
+    assert store.status()["active_generation"] == generation
+
+
+def test_write_vectors_rejects_invalid_dimension_and_nonfinite_values(semantic_store):
+    store = semantic_store
+    with pytest.raises(ValueError, match="dimension"):
+        store.write_vectors("bad", "fp", np.ones(7), None, np.ones(7), {})
+    invalid = _unit()
+    invalid[3] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        store.write_vectors("bad", "fp", invalid, None, invalid, {})
+
+
+@pytest.mark.parametrize("filters", [
+    {"not_a_filter": "x"},
+    {"person_count": "three"},
+    {"person_count": True},
+    {"month": "13"},
+])
+def test_validate_filters_rejects_malformed_predicates(semantic_store, filters):
+    with pytest.raises(ValueError):
+        semantic_store.validate_filters(filters)
+
+
+def test_filtered_person_mask_is_applied_before_rankings(semantic_store, monkeypatch):
+    store = semantic_store
+    rows = {
+        "sunny-person": _row("sunny-person", weather="sunny"),
+        "sunny-other": _row("sunny-other", weather="sunny"),
+        "rainy-person": _row("rainy-person", weather="rainy"),
+    }
+    generation = _seed_generation(store, rows)
+    store.activate(generation)
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+    monkeypatch.setattr("tagger.get_person_embedding", lambda _person: [1.0])
+    monkeypatch.setattr("faces.query_person_faces", lambda _target: {"sunny-person", "rainy-person"})
+
+    metas, orders, _ = store.ranked("bicycle", {"weather": "sunny"}, person="A")
+
+    assert [metas[index]["id"] for index in orders["image"]] == ["sunny-person"]
+    assert all(metas[index]["id"] != "sunny-other" for index in orders["combined"])
+
+
+def test_deleted_catalog_rows_and_stale_captions_do_not_score_as_fresh(semantic_store, monkeypatch):
+    store = semantic_store
+    rows = {"stale": _row("stale"), "deleted": _row("deleted")}
+    generation = _seed_generation(store, rows, vectors={
+        identity: {"image": [_unit()], "caption": _unit(), "joint": [_unit()]}
+        for identity in rows
+    })
+    store.activate(generation)
+    _catalog_write(store, {"stale": _row("stale", caption="a blue car")})
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+
+    data = store.snapshot(generation)
+    assert [meta["id"] for meta in data["metas"]] == ["stale"]
+    assert data["doc_valid"].tolist() == [False]
+    assert data["joint_valid"].tolist() == [False]
+    metas, orders, _ = store.ranked("bicycle", generation=generation)
+    assert orders["caption"] == []
+    assert [metas[index]["id"] for index in orders["image"]] == ["stale"]
+
+
+def test_snapshot_cache_invalidates_when_catalog_gains_a_row(semantic_store):
+    store = semantic_store
+    generation = _seed_generation(store, {"one": _row("one")})
+    first = store.snapshot(generation)
+    _catalog_write(store, {"one": _row("one"), "two": _row("two")})
+
+    second = store.snapshot(generation)
+
+    assert second is not first
+    # The new row has no generation member and must not be represented by a
+    # fabricated or stale vector while previewing the existing generation.
+    assert [meta["id"] for meta in second["metas"]] == ["one"]
+
+
+def test_noncurrent_incomplete_generation_cannot_be_previewed(semantic_store):
+    store = semantic_store
+    older = _seed_generation(store, {"older": _row("older")})
+    current = _seed_generation(store, {"current": _row("current")})
+    with store.connection() as conn:
+        store.state_put(conn, "job", {"running": True, "state": "indexing", "generation": current})
+
+    with pytest.raises(store.SemanticUnavailable, match="current staged build"):
+        store._resolve_generation(older, preview=True)
+    assert store._resolve_generation(current, preview=True)[0] == current
+
+
+def test_lost_lease_cannot_write_vectors_or_commit_membership(semantic_store):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {"running": True, "state": "indexing", "lease": "current-lease"})
+
+    with pytest.raises(store.BuildConflict, match="ownership changed"):
+        store.write_vectors("orphan", "fp", _unit(), None, _unit(), {}, lease="lost-lease")
+    with pytest.raises(store.BuildConflict, match="ownership changed"):
+        store.commit_member("generation", "orphan", "fp", "lost-lease")
+    with store.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM vectors").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM members").fetchone()[0] == 0
+
+
+def test_video_frame_checkpoint_is_reused_without_model_work(semantic_store):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {"running": True, "state": "indexing", "lease": "lease-1"})
+    image, joint = _unit(4), _unit(8)
+
+    store.write_frame("video", "fp", "frame-key", image, joint, "lease-1")
+    reused = store.cached_frame("video", "fp", "frame-key")
+    store.write_frame("video", "fp", "frame-key", _unit(9), _unit(10), "lease-1")
+    reused_after_duplicate = store.cached_frame("video", "fp", "frame-key")
+
+    assert np.allclose(reused[0], image)
+    assert np.allclose(reused[1], joint)
+    assert np.allclose(reused_after_duplicate[0], image)
+    with store.connection() as conn:
+        assert conn.execute("SELECT count(*) FROM frame_cache").fetchone()[0] == 1
+
+
+def test_lost_lease_cannot_write_video_frame_checkpoint(semantic_store):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {"running": True, "state": "indexing", "lease": "current"})
+
+    with pytest.raises(store.BuildConflict, match="ownership changed"):
+        store.write_frame("video", "fp", "frame-key", _unit(), _unit(), "expired")
+    assert store.cached_frame("video", "fp", "frame-key") is None
+
+
+def test_stat_changed_original_is_skipped_from_rankings(semantic_store, tmp_path, monkeypatch):
+    store = semantic_store
+    media = tmp_path / "synthetic.jpg"
+    media.write_bytes(b"synthetic image bytes")
+    row = _row("changed-file")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"changed-file": row}, stat=True)
+    with store.connection() as conn:
+        stored = conn.execute("SELECT metadata FROM vectors WHERE id='changed-file'").fetchone()[0]
+        meta = json.loads(stored)
+        meta["file_signature"] = store.file_signature(str(media))
+        conn.execute("UPDATE vectors SET metadata=? WHERE id='changed-file'", (json.dumps(meta),))
+    store.activate(generation)
+    previous = media.stat()
+    media.write_bytes(b"changed synthetic image bytes")
+    import os
+    os.utime(media, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+
+    result = store.search("bicycle", mode="image", generation=generation)
+
+    assert result["results"] == []
+    assert result["stale_skipped"] == 1
+
+
+def test_catalog_changes_mark_active_generation_stale(semantic_store, tmp_path):
+    store = semantic_store
+    media = tmp_path / "one.jpg"
+    media.write_bytes(b"synthetic source")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    store.activate(generation, verify_source=True)
+    assert store.status()["ready"] is True
+
+    _catalog_write(store, {"one": _row("one"), "two": _row("two")})
+
+    status = store.status()
+    assert status["stale"] is True
+    assert status["ready"] is False
+
+
+def test_verify_source_rejects_changed_manifest_before_activation(semantic_store, tmp_path):
+    store = semantic_store
+    media = tmp_path / "source.jpg"
+    media.write_bytes(b"first synthetic image")
+    row = _row("source")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"source": row}, stat=True)
+    previous = media.stat()
+    media.write_bytes(b"second synthetic image")
+    import os
+    os.utime(media, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+
+    with pytest.raises(ValueError, match="Library changed before index publication"):
+        store.activate(generation, verify_source=True)
+    assert store.status()["ready"] is False
+
+
+def test_verify_source_activates_matching_synthetic_jpeg(semantic_store, tmp_path):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "matching-source.jpg"
+    Image.new("RGB", (3, 2), color=(128, 32, 16)).save(media, format="JPEG")
+    row = _row("matching-source")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"matching-source": row}, stat=True)
+
+    store.activate(generation, verify_source=True)
+
+    assert store.status()["ready"] is True
+    assert store.status()["stale"] is False
+
+
+def test_video_image_mode_uses_maximum_frame_similarity(semantic_store, monkeypatch):
+    store = semantic_store
+    rows = {"video": _row("video", media_type="video"), "photo": _row("photo")}
+    image_vectors = {
+        "video": [_unit(0, sign=-1), _unit(0, sign=1)],
+        "photo": [_unit(0, sign=0.8) + _unit(1, sign=0.6)],
+    }
+    generation = _seed_generation(store, rows, vectors={
+        identity: {"image": vectors, "joint": vectors}
+        for identity, vectors in image_vectors.items()
+    })
+    store.activate(generation)
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+
+    metas, orders, _ = store.ranked("scene", generation=generation)
+
+    assert [metas[index]["id"] for index in orders["image"]] == ["video", "photo"]
+
+
+def test_evaluation_metrics_stay_null_until_entire_pool_is_judged(semantic_store):
+    payload = {
+        "pool": [{"id": "known-a"}, {"id": "known-b"}],
+        "rankings": {"image": ["known-a"], "caption": ["known-b", "known-a"]},
+        "judgments": {"known-a": 3},
+    }
+    metrics, complete = semantic_store.evaluation_metrics(payload)
+    assert complete is False
+    assert metrics["image"]["precision_at_10"] is None
+    assert metrics["image"]["pooled_ndcg_at_10"] is None
+    assert metrics["image"]["mrr_at_10"] is None
+
+
+def test_short_rankings_use_fixed_ten_slot_precision_and_reject_unknown_ids(semantic_store):
+    store = semantic_store
+    payload = {
+        "pool": [{"id": "known-a"}],
+        "rankings": {"image": ["known-a"]},
+        "judgments": {"known-a": 2},
+    }
+    metrics, complete = store.evaluation_metrics(payload)
+    assert complete is True
+    assert metrics["image"]["precision_at_10"] == pytest.approx(0.1)
+    assert metrics["image"]["mrr_at_10"] == 1
+
+    with store.connection() as conn:
+        conn.execute("INSERT INTO evaluations VALUES (?,?,?)", (
+            "eval-1", json.dumps({"pool": [{"id": "known-a"}],
+                                  "rankings": {"image": ["known-a"]},
+                                  "judgments": {}}), 1.0,
+        ))
+    with pytest.raises(ValueError, match="pooled photo"):
+        store.evaluation("eval-1", {"unknown-id": 2})
+
+
+def test_status_stale_timeout_clears_lease_and_blocks_old_worker(semantic_store):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "stale-lease",
+            "updated_at": time.time() - 700,
+        })
+
+    result = store.status()
+
+    assert result["job"]["running"] is False
+    assert result["job"]["state"] == "interrupted"
+    assert result["job"].get("lease") is None
+    assert store.job_update("stale-lease", running=False, state="incomplete") is False
+    assert store.status()["job"]["state"] == "interrupted"
+    with pytest.raises(store.BuildConflict):
+        store.write_vectors("orphan", "fp", _unit(), None, _unit(), {}, lease="stale-lease")
+    with pytest.raises(store.BuildConflict):
+        store.commit_member("gen", "orphan", "fp", "stale-lease")
+
+
+def test_status_stale_check_rechecks_under_begin_immediate(semantic_store, monkeypatch):
+    store = semantic_store
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "live-lease",
+            "updated_at": time.time() - 700,
+        })
+
+    real_state_get = store.state_get
+    calls = {"job": 0}
+
+    def racy_state_get(conn, key, default=None):
+        value = real_state_get(conn, key, default)
+        if key == "job":
+            calls["job"] += 1
+            if calls["job"] == 1:
+                with closing(sqlite3.connect(store.SEMANTIC_DB_PATH, timeout=20)) as other:
+                    other.execute("BEGIN IMMEDIATE")
+                    updated = dict(value, updated_at=time.time())
+                    other.execute(
+                        "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        ("job", json.dumps(updated)),
+                    )
+                    other.commit()
+        return value
+
+    monkeypatch.setattr(store, "state_get", racy_state_get)
+
+    result = store.status()
+
+    assert calls["job"] == 2
+    assert result["job"]["running"] is True
+    assert result["job"]["state"] == "indexing"
+    assert result["job"].get("lease") == "live-lease"
+
+
+def test_activate_does_not_hold_catalog_write_lock_during_fingerprinting(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "unlocked.jpg"
+    Image.new("RGB", (4, 4), color=(20, 40, 60)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    real_fp = store.fingerprint
+    checked = []
+
+    def unlocked_fp(identity, item_row, *, stat=True):
+        with closing(sqlite3.connect(store.IMAGE_CATALOG_PATH, timeout=0.05)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        checked.append(identity)
+        return real_fp(identity, item_row, stat=stat)
+
+    monkeypatch.setattr(store, "fingerprint", unlocked_fp)
+
+    store.activate(generation, verify_source=True)
+
+    assert checked == ["one"]
+    assert store.status()["ready"] is True
+
+
+def test_activate_detects_concurrent_catalog_write_during_fingerprinting(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "concurrent.jpg"
+    Image.new("RGB", (4, 4), color=(80, 40, 20)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    real_fp = store.fingerprint
+
+    def mutating_fp(identity, item_row, *, stat=True):
+        fp = real_fp(identity, item_row, stat=stat)
+        with closing(sqlite3.connect(store.IMAGE_CATALOG_PATH, timeout=0.05)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute(
+                "INSERT OR REPLACE INTO images(id,data_json) VALUES (?,?)",
+                ("two", json.dumps(_row("two"))),
+            )
+            other.commit()
+        return fp
+
+    monkeypatch.setattr(store, "fingerprint", mutating_fp)
+
+    with pytest.raises(store.CatalogChanged, match="Library changed before index publication"):
+        store.activate(generation, verify_source=True)
+    assert store.status()["ready"] is False
+
+
+def test_start_env_allowlist_keeps_cache_vars_and_drops_secrets(semantic_store, monkeypatch):
+    store = semantic_store
+    captured = {}
+
+    monkeypatch.setenv("HOME", "/synthetic/home")
+    monkeypatch.setenv("XDG_CACHE_HOME", "/synthetic/xdg-cache")
+    monkeypatch.setenv("HF_HOME", "/synthetic/hf-cache")
+    monkeypatch.setenv("TORCH_HOME", "/synthetic/torch-cache")
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-secret-do-not-pass")
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: captured.update(env=kwargs["env"]) or object())
+
+    store.start()
+
+    assert captured["env"]["HOME"] == "/synthetic/home"
+    assert captured["env"]["XDG_CACHE_HOME"] == "/synthetic/xdg-cache"
+    assert captured["env"]["HF_HOME"] == "/synthetic/hf-cache"
+    assert captured["env"]["TORCH_HOME"] == "/synthetic/torch-cache"
+    assert "GEMINI_API_KEY" not in captured["env"]
+
+
+def test_legacy_search_handles_deleted_item_between_search_and_snapshot(semantic_store, monkeypatch):
+    store = semantic_store
+    rows = {"keep": _row("keep"), "gone": _row("gone")}
+    generation = _seed_generation(store, rows, vectors={
+        identity: {"image": [_unit()], "caption": _unit(), "joint": [_unit()]}
+        for identity in rows
+    })
+    store.activate(generation)
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+    real_snapshot = store.snapshot
+    calls = {"count": 0}
+
+    def racy_snapshot(gen):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            _catalog_write(store, {"keep": _row("keep")})
+            store._snapshot_cache = None
+        return real_snapshot(gen)
+
+    monkeypatch.setattr(store, "snapshot", racy_snapshot)
+
+    result = store.legacy_search("bicycle")
+
+    assert result["ids"] == [["keep"]]
+    assert [item["id"] for item in result["metadatas"][0]] == ["keep"]

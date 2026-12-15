@@ -41,6 +41,8 @@
   let smartError = "";
   let personNotFound = false;
   let filterError = false;
+  let smartContext = null;
+  let smartStale = false;
   let filtersOpen = false;
   let filtersLoading = false;
   let filtersLoaded = false;
@@ -355,15 +357,18 @@
       if (selected[key] && selected[key] !== "All") filters[key] = selected[key];
     }
     const request = smartGate.begin();
+    const submitted = { q: q.trim(), person: person.trim(), filters: { ...filters } };
     clearSelection();
     loading = true;
     smartError = "";
     personNotFound = false;
     filterError = false;
     try {
-      const response = await api.search(q.trim(), filters, person.trim(), 200, { signal: request.signal });
+      const response = await api.search(submitted.q, filters, submitted.person, 200, { signal: request.signal });
       if (!request.isCurrent()) return;
       smartResults = Array.isArray(response.results) ? response.results : [];
+      smartContext = submitted;
+      smartStale = !!response.stale || Number(response.stale_skipped) > 0;
       personNotFound = !!response.person_not_found;
       filterError = !!response.filter_error;
     } catch (error) {
@@ -386,6 +391,8 @@
     mediaType = "all";
     selected = Object.fromEntries(FILTER_ORDER.map(([key]) => [key, "All"]));
     smartResults = null;
+    smartContext = null;
+    smartStale = false;
     smartError = "";
     browseError = "";
     personNotFound = false;
@@ -663,9 +670,12 @@
   {#if filterError}
     <div class="notice">Some filters could not be applied, so these results may be broader than requested.</div>
   {/if}
+  {#if mode === "smart" && smartResults !== null && smartStale}
+    <div class="notice">Your library changed since the search index was built. Refresh it in Discover to include the latest changes.</div>
+  {/if}
 
   <div class="results-heading">
-    <div><h2>{mode === "smart" ? (smartResults !== null ? "Search results" : "Search the library") : q.trim() || year ? "Matching moments" : "Your memories"}</h2>
+    <div><h2>{mode === "smart" ? (smartResults !== null ? smartContext?.q ? `Results for “${smartContext.q}”` : "Search results" : "Search the library") : q.trim() || year ? "Matching moments" : "Your memories"}</h2>
       {#if mode === "smart" && smartResults === null}<p>Describe a memory above to search your collection.</p>
       {:else if initialLoading}<p>Opening your collection…</p>
       {:else}<p aria-live="polite">{displayedTotal.toLocaleString()} {displayedTotal === 1 ? "memory" : "memories"}{loading ? " · Updating" : ""}</p>{/if}
