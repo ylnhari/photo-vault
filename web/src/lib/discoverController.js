@@ -8,6 +8,34 @@ import {
   saveOutcome,
 } from "./discoverState.js";
 
+export const CONTROLLER_STATE_KEYS = {
+  read: [
+    "visible",
+    "hidden",
+    "destroyed",
+    "jobBusy",
+    "statusError",
+    "evaluation",
+    "editingRatings",
+    "saveBusy",
+    "searchBusy",
+    "searchError",
+    "evaluationBusy",
+  ],
+  write: [
+    "status",
+    "statusError",
+    "jobBusy",
+    "evaluation",
+    "evaluationBusy",
+    "evaluationError",
+    "editingRatings",
+    "metricsFresh",
+    "saveBusy",
+    "saveError",
+  ],
+};
+
 export function createDiscoverController({
   api,
   explain = (error) => error?.message || "The request could not be completed.",

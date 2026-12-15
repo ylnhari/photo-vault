@@ -51,6 +51,7 @@
       saveBusy,
       searchBusy,
       searchError,
+      evaluationBusy,
     }),
     setState: (patch) => {
       if ("status" in patch) status = patch.status;
