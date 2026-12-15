@@ -2,19 +2,21 @@ import time
 import threading
 from collections import OrderedDict
 
-import chromadb.errors
-
 import db
 from embeddings import get_embedding, get_active_model, get_registry  # noqa: F401 — get_active_model is a test patch point
 from tagger import get_person_embedding
 from faces import query_person_faces
 
-# ChromaDB's own signal for "the where clause itself is malformed/unsupported"
-# (bad operator, wrong value type, etc). Anything else (connection drops,
-# internal errors) is a real failure and must NOT be silently downgraded to
-# an unfiltered query — the caller would get results that look right but
-# quietly ignore the filter the user asked for.
-_MALFORMED_FILTER_ERRORS = (ValueError, chromadb.errors.InvalidArgumentError)
+# Only scalar fields written by indexer.build_embed_payload and exposed by the
+# Smart Search FILTER_ORDER may be used as predicates. Keeping this allowlist
+# here prevents arbitrary Chroma metadata access and makes the filter contract
+# independent of provider-side schema errors.
+_STRING_FILTERS = {
+    "year", "month", "place", "weather", "occasion", "festival_name",
+    "scene", "group_size", "clothing_style", "mood", "location_type",
+    "season", "photo_type",
+}
+_SEMANTIC_FILTERS = _STRING_FILTERS | {"person_count"}
 
 # Hard cap on the exhaustive metadata-only "browse by filter" fetch (#4).
 # ChromaDB's collection.get(where=...) is a direct metadata scan, not a
@@ -82,17 +84,36 @@ def _embed_query(text: str, model_name: str | None = None,
 
 
 def build_where_clause(filters: dict) -> dict | None:
+    if filters is None:
+        filters = {}
+    if not isinstance(filters, dict):
+        raise ValueError("filters must be an object")
     clauses = []
     for key, value in filters.items():
-        if value and value != "All":
-            # person_count is stored as an int in Chroma metadata; the UI
-            # sends filter values as strings, so $eq needs the same type.
-            if key == "person_count":
-                try:
-                    value = int(value)
-                except (TypeError, ValueError):
-                    continue
-            clauses.append({key: {"$eq": value}})
+        if key not in _SEMANTIC_FILTERS:
+            raise ValueError(f"unsupported search filter: {key}")
+        if value is None or value == "" or value == "All":
+            continue
+        if key == "person_count":
+            # Chroma stores person_count as an integer. The UI sends select
+            # values as strings, while direct API callers may send JSON ints.
+            if isinstance(value, bool):
+                raise ValueError("person_count must be a non-negative integer")
+            if isinstance(value, str) and value.isascii() and value.isdecimal():
+                value = int(value)
+            if not isinstance(value, int) or value < 0:
+                raise ValueError("person_count must be a non-negative integer")
+        else:
+            if not isinstance(value, str) or not value.strip() or len(value) > 200:
+                raise ValueError(f"{key} must be a non-empty string of at most 200 characters")
+            if key == "year" and value != "unknown" and not (len(value) == 4 and value.isascii() and value.isdecimal()):
+                raise ValueError("year must be a four-digit year or 'unknown'")
+            if key == "month" and value != "unknown" and value not in {
+                "01", "02", "03", "04", "05", "06",
+                "07", "08", "09", "10", "11", "12",
+            }:
+                raise ValueError("month must be a two-digit month from 01 to 12 or 'unknown'")
+        clauses.append({key: {"$eq": value}})
     if not clauses:
         return None
     if len(clauses) == 1:
@@ -125,6 +146,16 @@ def _intersect_with_person(result: dict, person_ids: set) -> dict:
 
 
 def search_images(query: str, top_k: int = 50, filters: dict = None, person: str = None):
+    where_clause = build_where_clause(filters)
+    # Only a fully verified, atomically activated generation takes over the
+    # existing Smart Search. In-progress previews remain an explicit UI action.
+    if (query or "").strip():
+        import semantic_store
+        if semantic_store.has_active_index():
+            try:
+                return semantic_store.legacy_search(query, filters, person, top_k)
+            except semantic_store.SemanticUnavailable as exc:
+                raise SearchUnavailableError(str(exc)) from exc
     # Snapshot registry and collection together once. The active selection may
     # change while an API request is running; this search must use one profile.
     try:
@@ -157,7 +188,6 @@ def search_images(query: str, top_k: int = 50, filters: dict = None, person: str
             person_ids = query_person_faces(target)
 
     q = (query or "").strip()
-    where_clause = build_where_clause(filters or {})
 
     def _finish(result: dict) -> dict:
         if person_not_found:
@@ -203,34 +233,12 @@ def search_images(query: str, top_k: int = 50, filters: dict = None, person: str
     if query_embedding is None:
         return None
 
-    filter_error = False
-    try:
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(max(1, top_k), SEMANTIC_RESULT_LIMIT, collection.count()),
-            where=where_clause,
-            ids=sorted(person_ids) if person_ids is not None else None,
-        )
-    except _MALFORMED_FILTER_ERRORS as e:
-        if where_clause is None:
-            # Nothing filter-related to blame this on — a genuine query
-            # failure, not a malformed-filter fallback case. Let it propagate.
-            raise
-        # A malformed/unsupported filter must not silently turn into an
-        # unfiltered query that looks like it honored the filter. Fall back,
-        # but mark the result so callers can surface that the filter did NOT
-        # apply, and log server-side for diagnosis.
-        print(f"[search] where clause {where_clause!r} rejected by the index "
-              f"({e}); falling back to an UNFILTERED query")
-        filter_error = True
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=min(max(1, top_k), SEMANTIC_RESULT_LIMIT, collection.count()),
-            ids=sorted(person_ids) if person_ids is not None else None,
-        )
-
-    if filter_error:
-        results["filter_error"] = True
+    results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=min(max(1, top_k), SEMANTIC_RESULT_LIMIT, collection.count()),
+        where=where_clause,
+        ids=sorted(person_ids) if person_ids is not None else None,
+    )
     return _finish(results)
 
 # Filter values require a full metadata scan of the collection; cache briefly

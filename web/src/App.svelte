@@ -5,6 +5,7 @@ import { api } from "./lib/api.js";
 
   const TABS = [
     { name: "Library", icon: "▦", load: () => import("./lib/SearchTab.svelte") },
+    { name: "Discover", icon: "⌕", load: () => import("./lib/DiscoverTab.svelte") },
     { name: "Timeline", icon: "◷", load: () => import("./lib/TimelineTab.svelte") },
     { name: "Map", icon: "⌖", load: () => import("./lib/MapTab.svelte") },
     { name: "Albums", icon: "▤", load: () => import("./lib/AlbumsTab.svelte") },
@@ -171,6 +172,7 @@ import { api } from "./lib/api.js";
         <section class="view-panel" class:library={item.name === "Library"} class:current={tab === item.name}
                  aria-hidden={tab !== item.name}>
           <svelte:component this={components[item.name]}
+            visible={tab === item.name}
             indexedCount={indexedCount}
             on:select={onSelect}
             on:deleted={onDeleted}
@@ -241,13 +243,13 @@ import { api } from "./lib/api.js";
     .mobile-topbar .brand-mark { width: 27px; height: 27px; font-size: 15px; }
     .mobile-job { margin-left: auto; color: var(--accent); font-size: 11px; }
     .mobile-nav { position: fixed; inset: auto 0 0; z-index: 30; display: grid;
-      grid-template-columns: repeat(6, 1fr); padding: 7px 5px calc(7px + env(safe-area-inset-bottom));
+      grid-template-columns: repeat(7, 1fr); padding: 7px 5px calc(7px + env(safe-area-inset-bottom));
       border-top: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 94%, transparent);
       backdrop-filter: blur(14px); }
     .mobile-nav-item { display: flex; min-width: 0; flex-direction: column; align-items: center; gap: 3px;
       padding: 5px 1px; border: 0; border-radius: 9px; color: #66726f; background: transparent; }
     .mobile-nav-item > span { font-size: 17px; line-height: 1.1; }
-    .mobile-nav-item small { font-size: 9px; white-space: nowrap; }
+    .mobile-nav-item small { font-size: 8px; white-space: nowrap; }
     .mobile-nav-item.active { color: #145b59; background: #e5f2ef; }
   }
 </style>

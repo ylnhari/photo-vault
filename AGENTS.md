@@ -114,6 +114,26 @@ make test         # uv run python -m pytest tests/ -q
 - `embedding_source` ("lm_studio" or "gemini") + `embedding_model` stored in ChromaDB per image
 - Different models produce different vector spaces — each gets its own collection, no mixing
 
+## Local multimodal search
+
+`semantic_store.py` owns a separate ignored SQLite index of pinned EmbeddingGemma 2
+image, caption, and joint embeddings plus local relevance judgments. `semantic_worker.py`
+is an internal, low-priority background process controlled through `/api/semantic`
+and the lazy Discover screen. Query inference uses a separate text-only encoder.
+`make install` installs the `multimodal` extra; public weights are downloaded on
+first indexing, and media inference stays local. No cloud fallback is permitted
+for these vectors. Configuration and paths live in `constants.py`.
+
+Publish only verified complete generations atomically; preserve old indexes.
+Interrupted builds resume, failed builds remain explicit, and partial previews
+require an explicit request. Full image/text search uses exact normalized cosine
+and rank fusion with lexical candidates. Validate filters and constrain person
+and metadata before ranking. Exclude changed/deleted media and stale caption
+vectors. Existing Smart Search uses the complete visual index once activated.
+Pooled relevance metrics require human judgments and do not establish full-library
+recall. All tests use synthetic fixtures and mocked models. See
+`docs/multimodal-search.md` for the full contract.
+
 ## Attributes extracted per photo (single LM Studio/Gemini call at index time)
 caption, scene, location_type, weather, season, time_of_day,
 occasion, group_size, clothing_style, mood, objects, people_description

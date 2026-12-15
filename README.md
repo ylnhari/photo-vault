@@ -187,7 +187,7 @@ System folders (`$RECYCLE.BIN`, `System Volume Information`, `.Trashes`, `.Trash
 cd photo-vault
 copy .env.example .env          # then edit .env — add GEMINI_API_KEY if using Gemini
 
-uv sync --extra dev             # backend deps + pytest
+uv sync --extra dev --extra multimodal  # backend, local visual search, and pytest
 cd web; npm install; npm run build; cd ..   # build the SPA
 uv run python src/serve.py      # → http://127.0.0.1:8768
 

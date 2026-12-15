@@ -3,7 +3,7 @@
         docker-build docker-up docker-down
 
 install:
-	uv sync --extra dev
+	uv sync --extra dev --extra multimodal
 	cd web && npm install
 
 build:

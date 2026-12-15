@@ -111,6 +111,11 @@ EMBEDDING_REGISTRY_PATH = os.path.join(DATA_DIR, "embedding_registry.json")
 FOLDERS_CONFIG_PATH = os.path.join(DATA_DIR, "folders.json")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 ALBUMS_PATH = os.path.join(DATA_DIR, "albums.json")
+SEMANTIC_DB_PATH = os.path.join(DATA_DIR, "semantic_search.db")
+SEMANTIC_MODEL = "google/embeddinggemma-2"
+SEMANTIC_REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b"
+SEMANTIC_DIMENSION = 768
+SEMANTIC_VIDEO_FPS = 2.0
 
 # Defaults
 DEFAULT_TARGET_DIR = os.path.join(os.path.expanduser("~"), "Pictures")
