@@ -1007,3 +1007,111 @@ def test_process_lock_and_sqlite_lock_order_never_invert(semantic_store, monkeyp
 
     store.start()
     assert store.status()["job"]["running"] is True
+
+
+def test_status_reads_single_snapshot_and_ends_transaction(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "snap.jpg"
+    Image.new("RGB", (4, 4), color=(15, 25, 35)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-1",
+            "generation": generation, "updated_at": time.time(),
+        })
+
+    tracked = {"rollback_calls": 0, "in_tx_at_exit": None}
+    real_connection = store.connection
+
+    class _TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def rollback(self):
+            tracked["rollback_calls"] += 1
+            return self._inner.rollback()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def tracked_connection():
+        with real_connection() as conn:
+            wrapped = _TrackedConn(conn)
+            try:
+                yield wrapped
+            finally:
+                tracked["in_tx_at_exit"] = conn.in_transaction
+
+    real_state_get = store.state_get
+    activated = {"done": False}
+
+    def racy_state_get(conn, key, default=None):
+        val = real_state_get(conn, key, default)
+        if key == "job" and not activated["done"]:
+            activated["done"] = True
+            monkeypatch.setattr(store, "connection", real_connection)
+            monkeypatch.setattr(store, "state_get", real_state_get)
+            store.activate(generation, lease="lease-1", verify_source=True)
+            store.job_update("lease-1", running=False, state="complete")
+        return val
+
+    monkeypatch.setattr(store, "connection", tracked_connection)
+    monkeypatch.setattr(store, "state_get", racy_state_get)
+
+    res = store.status()
+
+    assert res["ready"] is False
+    assert res["active_generation"] is None
+    assert res["job"]["running"] is True
+    assert tracked["rollback_calls"] >= 1
+    assert tracked["in_tx_at_exit"] is False
+
+    res_after = store.status()
+    assert res_after["ready"] is True
+    assert res_after["job"]["state"] == "complete"
+
+
+def test_status_rollback_runs_on_snapshot_error(semantic_store, monkeypatch):
+    store = semantic_store
+    tracked = {"rollback_calls": 0, "in_tx_at_exit": None}
+    real_connection = store.connection
+
+    class _TrackedConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def rollback(self):
+            tracked["rollback_calls"] += 1
+            return self._inner.rollback()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def tracked_connection():
+        with real_connection() as conn:
+            try:
+                yield _TrackedConn(conn)
+            finally:
+                tracked["in_tx_at_exit"] = conn.in_transaction
+
+    real_state_get = store.state_get
+
+    def failing_state_get(conn, key, default=None):
+        if key == "active":
+            raise RuntimeError("snapshot failure")
+        return real_state_get(conn, key, default)
+
+    monkeypatch.setattr(store, "connection", tracked_connection)
+    monkeypatch.setattr(store, "state_get", failing_state_get)
+
+    with pytest.raises(RuntimeError, match="snapshot failure"):
+        store.status()
+
+    assert tracked["rollback_calls"] >= 1
+    assert tracked["in_tx_at_exit"] is False

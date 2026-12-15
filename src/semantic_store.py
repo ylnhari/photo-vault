@@ -295,24 +295,28 @@ def status():
         _reap_locked(reap_active=False)
         proc, proc_lease = _process, _process_lease
     with connection() as conn:
-        job = state_get(conn, "job", {})
-        if _worker_interrupted(job, proc, proc_lease):
-            conn.rollback()
-            conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN")
+        try:
             job = state_get(conn, "job", {})
             if _worker_interrupted(job, proc, proc_lease):
-                job.update(running=False, state="interrupted", phase="Resume available")
-                job.pop("lease", None)
-                state_put(conn, "job", job)
-                conn.commit()
-            else:
                 conn.rollback()
-        conn.execute("BEGIN")
-        active = state_get(conn, "active")
-        build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
-        build = dict(build_row) if build_row else None
-        expected_catalog = state_get(conn, "catalog:"+active) if active else None
-        conn.rollback()
+                conn.execute("BEGIN IMMEDIATE")
+                job = state_get(conn, "job", {})
+                if _worker_interrupted(job, proc, proc_lease):
+                    job.update(running=False, state="interrupted", phase="Resume available")
+                    job.pop("lease", None)
+                    state_put(conn, "job", job)
+                    conn.commit()
+                else:
+                    conn.rollback()
+                conn.execute("BEGIN")
+            active = state_get(conn, "active")
+            build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
+            build = dict(build_row) if build_row else None
+            expected_catalog = state_get(conn, "catalog:"+active) if active else None
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
     with _process_lock:
         _reap_locked(reap_active=(
             _process_lease == proc_lease

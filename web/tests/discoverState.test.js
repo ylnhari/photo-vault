@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequestGate } from "../src/lib/requestGate.js";
-import { applyCurrentResult } from "../src/lib/discoverState.js";
+import { applyCurrentResult, canApplyStatus, nextStatusError } from "../src/lib/discoverState.js";
 
 test("late evaluation response cannot replace state after a new search cancels it", async () => {
   const gate = createRequestGate();
@@ -27,4 +27,19 @@ test("evaluation response is ignored when its tab is hidden", () => {
   const applied = applyCurrentResult(request, () => false, { id: "hidden-evaluation" }, (value) => { evaluation = value; });
   assert.equal(applied, false);
   assert.equal(evaluation, null);
+});
+
+test("in-flight status poll cannot overwrite status while start/stop is busy", () => {
+  assert.equal(canApplyStatus({ serial: 2, currentSerial: 2, active: true, busy: true, force: false }), false);
+  assert.equal(canApplyStatus({ serial: 1, currentSerial: 2, active: true, busy: false, force: false }), false);
+  assert.equal(canApplyStatus({ serial: 2, currentSerial: 2, active: false, busy: false, force: false }), false);
+  assert.equal(canApplyStatus({ serial: 2, currentSerial: 2, active: true, busy: true, force: true }), true);
+  assert.equal(canApplyStatus({ serial: 2, currentSerial: 2, active: true, busy: false, force: false }), true);
+});
+
+test("fallback status refresh after start/stop failure preserves statusError", () => {
+  assert.equal(nextStatusError({ currentError: "Conflict", preserveError: true }), "Conflict");
+  assert.equal(nextStatusError({ currentError: "Conflict", preserveError: true, failedError: "Network" }), "Conflict");
+  assert.equal(nextStatusError({ currentError: "Conflict", preserveError: false }), "");
+  assert.equal(nextStatusError({ currentError: "", preserveError: false, failedError: "Network" }), "Network");
 });
