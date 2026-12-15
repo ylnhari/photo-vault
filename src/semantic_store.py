@@ -335,6 +335,7 @@ def start():
     with connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         old = state_get(conn, "job", {})
+        old_lease = old.get("lease")
         was_running = bool(old.get("running"))
         is_stale = was_running and (time.time() - old.get("updated_at", 0) >= 600)
         is_dead = _dead_worker(old, prev_proc, prev_lease)
@@ -353,7 +354,9 @@ def start():
         _process_seq += 1
         my_seq = _process_seq
         if _process is not None:
-            if is_stale and bool(_process_lease) and _process_lease == old.get("lease") and not _process_exited(_process):
+            owned_stale = is_stale and bool(_process_lease) and _process_lease == old_lease
+            was_interrupted = not was_running and old.get("state") == "interrupted"
+            if (owned_stale or was_interrupted) and not _process_exited(_process):
                 to_terminate = _process
             else:
                 _track_pending_locked(_process)
