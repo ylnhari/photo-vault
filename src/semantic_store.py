@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+from pathlib import Path
 import random
 import re
 import sqlite3
@@ -45,6 +46,7 @@ _process_seq = 0
 _pending_processes = []
 _warm_thread = None
 _warm_lock = threading.Lock()
+_JOB_STALE_TIMEOUT_S = 600
 _SCHEMA = f"gemma2-full-image-caption-joint-768-v2-video{SEMANTIC_VIDEO_FPS:g}fps-scenes-max"
 
 
@@ -109,12 +111,15 @@ def state_put(conn, key, value):
                  (key, json.dumps(value)))
 
 
+def _catalog_ro_uri():
+    return Path(os.path.abspath(IMAGE_CATALOG_PATH)).as_uri() + "?mode=ro"
+
+
 def catalog_rows():
     if not os.path.exists(IMAGE_CATALOG_PATH):
         return {}
     # The worker never writes into the production catalog or calls provider code.
-    uri = "file:" + os.path.abspath(IMAGE_CATALOG_PATH).replace("\\", "/") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=20)
+    conn = sqlite3.connect(_catalog_ro_uri(), uri=True, timeout=20)
     try:
         return {identity: json.loads(raw) for identity, raw in
                 conn.execute("SELECT id,data_json FROM images ORDER BY id")}
@@ -123,8 +128,7 @@ def catalog_rows():
 
 
 def catalog_row(identity):
-    uri = "file:" + os.path.abspath(IMAGE_CATALOG_PATH).replace("\\", "/") + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=20)
+    conn = sqlite3.connect(_catalog_ro_uri(), uri=True, timeout=20)
     try:
         row = conn.execute("SELECT data_json FROM images WHERE id=?", (identity,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -277,10 +281,13 @@ def _dead_worker(job, proc, proc_lease):
     return _process_exited(proc)
 
 
+def _job_timed_out(job, now=None):
+    current = time.time() if now is None else now
+    return bool(job.get("running")) and current - job.get("updated_at", 0) > _JOB_STALE_TIMEOUT_S
+
+
 def _worker_interrupted(job, proc, proc_lease):
-    if not job.get("running"):
-        return False
-    return time.time() - job.get("updated_at", 0) > 600 or _dead_worker(job, proc, proc_lease)
+    return _job_timed_out(job) or _dead_worker(job, proc, proc_lease)
 
 
 def status():
@@ -300,10 +307,12 @@ def status():
                 conn.commit()
             else:
                 conn.rollback()
+        conn.execute("BEGIN")
         active = state_get(conn, "active")
         build_row = conn.execute("SELECT * FROM builds WHERE generation=?", (active,)).fetchone() if active else None
         build = dict(build_row) if build_row else None
         expected_catalog = state_get(conn, "catalog:"+active) if active else None
+        conn.rollback()
     with _process_lock:
         _reap_locked(reap_active=(
             _process_lease == proc_lease
@@ -340,7 +349,7 @@ def start():
         old = state_get(conn, "job", {})
         old_lease = old.get("lease")
         was_running = bool(old.get("running"))
-        is_stale = was_running and (time.time() - old.get("updated_at", 0) >= 600)
+        is_stale = _job_timed_out(old)
         is_dead = _dead_worker(old, prev_proc, prev_lease)
         if was_running and not is_stale and not is_dead:
             raise BuildConflict("A local search index build is already running")

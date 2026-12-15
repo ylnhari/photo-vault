@@ -54,7 +54,7 @@
   $: coverage = searchMeta && Number(searchMeta.total) > 0
     ? Math.min(100, Math.round((Number(searchMeta.indexed) / Number(searchMeta.total)) * 100))
     : 0;
-  $: canEvaluate = !!submitted && !evaluationBusy && !searchBusy;
+  $: canEvaluate = !!submitted && !evaluationBusy && !searchBusy && !searchError;
 
   function requestPayload() {
     return {
@@ -144,6 +144,8 @@
     if (jobBusy) return;
     jobBusy = true;
     statusError = "";
+    statusSerial += 1;
+    statusController?.abort();
     try {
       status = await api.semanticStart();
     } catch (error) {
@@ -156,6 +158,8 @@
     if (jobBusy) return;
     jobBusy = true;
     statusError = "";
+    statusSerial += 1;
+    statusController?.abort();
     try {
       status = await api.semanticStop();
     } catch (error) {

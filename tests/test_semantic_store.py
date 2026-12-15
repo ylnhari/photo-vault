@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import sqlite3
 import subprocess
@@ -885,3 +885,125 @@ def test_status_does_not_reap_newer_start_handle_from_stale_snapshot(semantic_st
     assert fresh_status["job"]["state"] == "interrupted"
     assert proc2.wait_calls == 1
     assert store._process is None
+
+
+def test_catalog_reads_support_special_uri_characters(semantic_store, tmp_path, monkeypatch):
+    store = semantic_store
+    special_dir = tmp_path / "dir #1 %20"
+    special_dir.mkdir()
+    cat_path = special_dir / "catalog.db"
+    with closing(sqlite3.connect(cat_path)) as conn:
+        conn.execute("CREATE TABLE images (id TEXT PRIMARY KEY, data_json TEXT NOT NULL)")
+        conn.execute("INSERT INTO images(id,data_json) VALUES (?,?)", ("one", json.dumps(_row("one"))))
+        conn.commit()
+    monkeypatch.setattr(store, "IMAGE_CATALOG_PATH", str(cat_path))
+
+    rows = store.catalog_rows()
+    single = store.catalog_row("one")
+
+    assert list(rows) == ["one"]
+    assert single["filename"] == "one.jpg"
+
+
+def test_stale_timeout_boundary_consistent_between_status_and_start(semantic_store, monkeypatch):
+    store = semantic_store
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store.time, "time", lambda: now)
+    proc1 = _FakeProc(returncode=None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc1)
+
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-1",
+            "updated_at": now - store._JOB_STALE_TIMEOUT_S,
+        })
+
+    assert store.status()["job"]["running"] is True
+    with pytest.raises(store.BuildConflict):
+        store.start()
+
+    now += 0.001
+    timed_out = store.status()
+    assert timed_out["job"]["running"] is False
+    assert timed_out["job"]["state"] == "interrupted"
+
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-2",
+            "updated_at": now - store._JOB_STALE_TIMEOUT_S - 0.001,
+        })
+    started = store.start()
+    assert started["job"]["running"] is True
+    assert started["job"]["lease"] != "lease-2"
+
+
+def test_process_lock_and_sqlite_lock_order_never_invert(semantic_store, monkeypatch):
+    store = semantic_store
+    in_write_tx = [False]
+
+    class _LockOrderCheck:
+        def __init__(self, inner):
+            self._inner = inner
+            self.held = False
+
+        def __enter__(self):
+            assert not in_write_tx[0], "_process_lock acquired inside SQLite BEGIN IMMEDIATE"
+            self._inner.acquire()
+            self.held = True
+            return self
+
+        def __exit__(self, *args):
+            self.held = False
+            self._inner.release()
+
+    lock_proxy = _LockOrderCheck(store._process_lock)
+    monkeypatch.setattr(store, "_process_lock", lock_proxy)
+
+    class _CheckedConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper().startswith("BEGIN IMMEDIATE"):
+                assert not lock_proxy.held, "SQLite BEGIN IMMEDIATE executed inside _process_lock"
+                in_write_tx[0] = True
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            self._inner.commit()
+            in_write_tx[0] = False
+
+        def rollback(self):
+            self._inner.rollback()
+            in_write_tx[0] = False
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    real_connection = store.connection
+
+    @contextmanager
+    def checked_connection():
+        with real_connection() as conn:
+            try:
+                yield _CheckedConn(conn)
+            finally:
+                in_write_tx[0] = False
+
+    monkeypatch.setattr(store, "connection", checked_connection)
+
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    store.start()
+    assert store.status()["job"]["running"] is True
+    with pytest.raises(store.BuildConflict):
+        store.start()
+
+    proc1.returncode = -9
+    assert store.status()["job"]["state"] == "interrupted"
+
+    store.start()
+    assert store.status()["job"]["running"] is True

@@ -115,12 +115,6 @@ def build(lease):
         if not store.job_update(lease, phase="Verifying coverage", done=done, failed=0):
             store.job_update(lease, running=False, state="stopped", phase="Stopped; resume available")
             return
-        current = store.catalog_rows()
-        fresh = [(identity, store.fingerprint(identity, row)) for identity, row in current.items()]
-        verified = store.digest([store.profile(), fresh])
-        if verified != generation:
-            store.job_update(lease, running=False, state="changed", phase="Library changed; resume to refresh")
-            return
         try:
             store.activate(generation, lease=lease, verify_source=True)
         except ValueError as exc:
