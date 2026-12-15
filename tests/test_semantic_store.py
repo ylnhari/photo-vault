@@ -817,3 +817,71 @@ def test_start_clobber_window_does_not_overwrite_newer_start(semantic_store, mon
 
     assert status["job"]["running"] is False
     assert status["job"]["state"] == "interrupted"
+
+
+def test_start_queues_unkillable_timed_out_worker_in_pending_processes(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None, exit_on_terminate=False, exit_on_kill=False)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    store.start()
+    with store.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = store.state_get(conn, "job", {})
+        job["updated_at"] = time.time() - 700
+        store.state_put(conn, "job", job)
+
+    store.start()
+
+    assert proc1.terminate_calls == 1
+    assert proc1.kill_calls == 1
+    assert proc1.wait_calls == 2
+    assert store._pending_processes == [proc1]
+    assert store._process is proc2
+
+    proc1.returncode = -9
+    store.status()
+
+    assert proc1.wait_calls == 3
+    assert store._pending_processes == []
+
+
+def test_status_does_not_reap_newer_start_handle_from_stale_snapshot(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    first = store.start()
+    assert store.job_update(first["job"]["lease"], running=False, state="complete") is True
+    proc1.returncode = 0
+
+    real_state_get = store.state_get
+    raced = {"done": False, "lease2": None}
+
+    def racy_state_get(conn, key, default=None):
+        if key == "active" and not raced["done"]:
+            raced["done"] = True
+            second = store.start()
+            raced["lease2"] = second["job"]["lease"]
+            proc2.returncode = -9
+        return real_state_get(conn, key, default)
+
+    monkeypatch.setattr(store, "state_get", racy_state_get)
+
+    stale_status = store.status()
+
+    assert stale_status["job"]["state"] == "complete"
+    assert proc2.wait_calls == 0
+    assert store._process is proc2
+    assert store._process_lease == raced["lease2"]
+
+    fresh_status = store.status()
+
+    assert fresh_status["job"]["running"] is False
+    assert fresh_status["job"]["state"] == "interrupted"
+    assert proc2.wait_calls == 1
+    assert store._process is None

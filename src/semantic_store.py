@@ -305,7 +305,10 @@ def status():
         build = dict(build_row) if build_row else None
         expected_catalog = state_get(conn, "catalog:"+active) if active else None
     with _process_lock:
-        _reap_locked(reap_active=not job.get("running") or not _process_lease or _process_lease != job.get("lease"))
+        _reap_locked(reap_active=(
+            _process_lease == proc_lease
+            and (not job.get("running") or not _process_lease or _process_lease != job.get("lease"))
+        ))
     stale = bool(expected_catalog and expected_catalog != current_catalog_signature())
     return {"ready": bool(build and build["status"] == "ready" and build["profile"] == profile() and not stale),
             "stale": stale, "active_generation": active, "model": SEMANTIC_MODEL, "revision": SEMANTIC_REVISION,
@@ -341,10 +344,6 @@ def start():
         is_dead = _dead_worker(old, prev_proc, prev_lease)
         if was_running and not is_stale and not is_dead:
             raise BuildConflict("A local search index build is already running")
-        if was_running:
-            old.update(running=False, state="interrupted", phase="Resume available")
-            old.pop("lease", None)
-            state_put(conn, "job", old)
         state_put(conn, "job", {"running": True, "state": "preparing", "lease": lease,
                                 "total": 0, "done": 0, "failed": 0,
                                 "phase": "Preparing library", "updated_at": time.time()})
