@@ -20,6 +20,8 @@ def semantic_store(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "SEMANTIC_REVISION", "synthetic-revision")
     monkeypatch.setattr(store, "_snapshot_cache", None)
     monkeypatch.setattr(store, "_catalog_signature_cache", None)
+    monkeypatch.setattr(store, "_process", None)
+    monkeypatch.setattr(store, "_process_lease", None)
     monkeypatch.setattr(store, "document_text", lambda row: row.get("caption_json", ""))
     with sqlite3.connect(store.IMAGE_CATALOG_PATH) as conn:
         conn.execute("CREATE TABLE images (id TEXT PRIMARY KEY, data_json TEXT NOT NULL)")
@@ -515,3 +517,133 @@ def test_legacy_search_handles_deleted_item_between_search_and_snapshot(semantic
 
     assert result["ids"] == [["keep"]]
     assert [item["id"] for item in result["metadatas"][0]] == ["keep"]
+
+
+def test_preview_allowed_when_job_interrupted(semantic_store, monkeypatch):
+    store = semantic_store
+    generation = _seed_generation(store, {"one": _row("one")}, expected=2, status="building")
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "lease-1",
+            "generation": generation, "updated_at": time.time() - 700,
+        })
+    assert store.status()["job"]["state"] == "interrupted"
+    monkeypatch.setattr(store, "query_vector", lambda _query: _unit())
+
+    result = store.search("bicycle", preview=True)
+
+    assert result["preview"] is True
+    assert result["generation"] == generation
+    assert [item["id"] for item in result["results"]] == ["one"]
+
+
+class _FakeProc:
+    def __init__(self, returncode=None):
+        self.returncode = returncode
+        self.wait_calls = 0
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.wait_calls += 1
+        return self.returncode
+
+
+def test_status_detects_dead_worker_process_and_marks_interrupted(semantic_store, monkeypatch):
+    store = semantic_store
+    proc = _FakeProc(returncode=None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+
+    started = store.start()
+    lease = started["job"]["lease"]
+    assert started["job"]["running"] is True
+
+    proc.returncode = -9
+    result = store.status()
+
+    assert result["job"]["running"] is False
+    assert result["job"]["state"] == "interrupted"
+    assert result["job"].get("lease") is None
+    assert proc.wait_calls == 1
+    assert store._process is None
+    assert store.job_update(lease, running=False, state="incomplete") is False
+
+
+def test_start_detects_dead_worker_reaps_handle_and_allows_restart(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    proc2 = _FakeProc(returncode=None)
+    procs = iter([proc1, proc2])
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: next(procs))
+
+    first = store.start()
+    proc1.returncode = -9
+
+    second = store.start()
+
+    assert second["job"]["running"] is True
+    assert second["job"]["state"] == "preparing"
+    assert second["job"]["lease"] != first["job"]["lease"]
+    assert proc1.wait_calls == 1
+    assert store._process is proc2
+
+
+def test_status_and_start_ignore_dead_handle_owned_by_another_api_process(semantic_store, monkeypatch):
+    store = semantic_store
+    proc1 = _FakeProc(returncode=None)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc1)
+
+    store.start()
+    proc1.returncode = -9
+    with store.connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "other-api-lease",
+            "updated_at": time.time(),
+        })
+
+    result = store.status()
+
+    assert result["job"]["running"] is True
+    assert result["job"]["state"] == "indexing"
+    assert result["job"]["lease"] == "other-api-lease"
+    assert proc1.wait_calls == 1
+    assert store._process is None
+    with pytest.raises(store.BuildConflict):
+        store.start()
+
+
+def test_status_stale_timeout_releases_write_lock_before_catalog_signature(semantic_store, tmp_path, monkeypatch):
+    from PIL import Image
+
+    store = semantic_store
+    media = tmp_path / "active.jpg"
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(media, format="JPEG")
+    row = _row("one")
+    row["path"] = str(media)
+    generation = _seed_generation(store, {"one": row}, stat=True)
+    store.activate(generation, verify_source=True)
+    with store.connection() as conn:
+        store.state_put(conn, "job", {
+            "running": True, "state": "indexing", "lease": "stale-lease",
+            "updated_at": time.time() - 700,
+        })
+
+    real_sig = store.current_catalog_signature
+    checked = []
+
+    def unlocked_sig():
+        with closing(sqlite3.connect(store.SEMANTIC_DB_PATH, timeout=0.05)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        checked.append(True)
+        return real_sig()
+
+    monkeypatch.setattr(store, "current_catalog_signature", unlocked_sig)
+
+    result = store.status()
+
+    assert checked == [True]
+    assert result["job"]["state"] == "interrupted"
+    assert result["ready"] is True

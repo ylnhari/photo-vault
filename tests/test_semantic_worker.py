@@ -23,6 +23,8 @@ def worker_env(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "SEMANTIC_REVISION", "synthetic-revision")
     monkeypatch.setattr(store, "_snapshot_cache", None)
     monkeypatch.setattr(store, "_catalog_signature_cache", None)
+    monkeypatch.setattr(store, "_process", None)
+    monkeypatch.setattr(store, "_process_lease", None)
     monkeypatch.setattr(store, "document_text", lambda row: row.get("caption_json", ""))
     monkeypatch.setattr(worker, "_low_priority", lambda: None)
 
